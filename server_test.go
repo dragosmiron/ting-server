@@ -1,0 +1,282 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"unicode/utf8"
+)
+
+type fakeFCMSender struct {
+	messages []FCMMessage
+	err      error
+}
+
+func (f *fakeFCMSender) Send(_ context.Context, msg FCMMessage) error {
+	if f.err != nil {
+		return f.err
+	}
+	f.messages = append(f.messages, msg)
+	return nil
+}
+
+func TestHealthz_Returns200WithoutAuth(t *testing.T) {
+	sender := &fakeFCMSender{}
+	h := NewHandler(Config{
+		Secret: "super-secret",
+		Topic:  "alerts",
+	}, sender)
+
+	req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected status 200, got %d", rec.Code)
+	}
+}
+
+func TestNotify_RejectsMissingOrInvalidCredentials(t *testing.T) {
+	cases := []struct {
+		name   string
+		target string
+		auth   string
+	}{
+		{name: "no credentials", target: "/notify"},
+		{name: "wrong bearer token", target: "/notify", auth: "Bearer wrong"},
+		{name: "non-bearer scheme", target: "/notify", auth: "Basic c2VjcmV0"},
+		{name: "wrong query token", target: "/notify?token=wrong"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			sender := &fakeFCMSender{}
+			h := NewHandler(Config{Secret: "super-secret"}, sender)
+
+			req := httptest.NewRequest(http.MethodPost, tc.target, strings.NewReader(`{"title":"Hi","body":"There"}`))
+			if tc.auth != "" {
+				req.Header.Set("Authorization", tc.auth)
+			}
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusUnauthorized {
+				t.Fatalf("expected 401, got %d", rec.Code)
+			}
+			if len(sender.messages) != 0 {
+				t.Fatalf("expected 0 sent messages, got %d", len(sender.messages))
+			}
+		})
+	}
+}
+
+func TestNotify_AcceptsBearerAndQueryTokenAndSendsDataOnlyHighPriority(t *testing.T) {
+	cases := []struct {
+		name   string
+		target string
+		auth   string
+	}{
+		{name: "bearer header", target: "/notify", auth: "Bearer super-secret"},
+		{name: "query token", target: "/notify?token=super-secret"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			sender := &fakeFCMSender{}
+			h := NewHandler(Config{Secret: "super-secret"}, sender)
+
+			body := `{"title":"Gatus: API","body":"502 Bad Gateway","source":"gatus","url":"https://gatus.example.com"}`
+			req := httptest.NewRequest(http.MethodPost, tc.target, strings.NewReader(body))
+			if tc.auth != "" {
+				req.Header.Set("Authorization", tc.auth)
+			}
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusOK && rec.Code != http.StatusAccepted {
+				t.Fatalf("expected 2xx, got %d (%s)", rec.Code, rec.Body.String())
+			}
+			if len(sender.messages) != 1 {
+				t.Fatalf("expected 1 sent message, got %d", len(sender.messages))
+			}
+
+			msg := sender.messages[0]
+			if msg.Topic != "alerts" {
+				t.Errorf("expected default topic 'alerts', got %q", msg.Topic)
+			}
+			if msg.Android.Priority != "high" {
+				t.Errorf("expected android.priority 'high', got %q", msg.Android.Priority)
+			}
+			if msg.Data["title"] != "Gatus: API" {
+				t.Errorf("unexpected title: %q", msg.Data["title"])
+			}
+			if msg.Data["body"] != "502 Bad Gateway" {
+				t.Errorf("unexpected body: %q", msg.Data["body"])
+			}
+			if msg.Data["priority"] != "normal" {
+				t.Errorf("expected omitted priority to default to 'normal', got %q", msg.Data["priority"])
+			}
+			if msg.Data["source"] != "gatus" {
+				t.Errorf("unexpected source: %q", msg.Data["source"])
+			}
+			if msg.Data["url"] != "https://gatus.example.com" {
+				t.Errorf("unexpected url: %q", msg.Data["url"])
+			}
+		})
+	}
+}
+
+func TestNotify_RejectsMalformedJSONAndUnknownPriority(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+	}{
+		{name: "empty body", body: ""},
+		{name: "invalid json", body: "{not json"},
+		{name: "trailing json", body: `{"title":"a"}{"title":"b"}`},
+		{name: "unknown field", body: `{"title":"a","message":"apprise"}`},
+		{name: "unknown priority", body: `{"title":"a","priority":"urgent"}`},
+		{name: "uppercase priority", body: `{"title":"a","priority":"HIGH"}`},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			sender := &fakeFCMSender{}
+			h := NewHandler(Config{Secret: "super-secret"}, sender)
+
+			req := httptest.NewRequest(http.MethodPost, "/notify", strings.NewReader(tc.body))
+			req.Header.Set("Authorization", "Bearer super-secret")
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("expected 400, got %d (%s)", rec.Code, rec.Body.String())
+			}
+			if len(sender.messages) != 0 {
+				t.Fatalf("expected 0 sent messages, got %d", len(sender.messages))
+			}
+		})
+	}
+}
+
+func TestNotify_CustomTopicAndExplicitPriorities(t *testing.T) {
+	for _, prio := range []string{"low", "normal", "high"} {
+		t.Run("priority_"+prio, func(t *testing.T) {
+			sender := &fakeFCMSender{}
+			h := NewHandler(Config{Secret: "super-secret", Topic: "homelab-alerts"}, sender)
+
+			req := httptest.NewRequest(http.MethodPost, "/notify", strings.NewReader(`{"title":"T","priority":"`+prio+`"}`))
+			req.Header.Set("Authorization", "Bearer super-secret")
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusOK {
+				t.Fatalf("expected 200, got %d", rec.Code)
+			}
+			msg := sender.messages[0]
+			if msg.Topic != "homelab-alerts" {
+				t.Errorf("expected topic 'homelab-alerts', got %q", msg.Topic)
+			}
+			if msg.Data["priority"] != prio {
+				t.Errorf("expected data priority %q, got %q", prio, msg.Data["priority"])
+			}
+			if msg.Android.Priority != "high" {
+				t.Errorf("expected android.priority 'high', got %q", msg.Android.Priority)
+			}
+		})
+	}
+}
+
+func TestNotify_TruncatesOversizedBodyUTF8SafelyWithin4096Bytes(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+	}{
+		{name: "ascii", body: strings.Repeat("a", 5000)},
+		{name: "4-byte emoji", body: strings.Repeat("🔥", 1500)},
+		{name: "mixed multibyte and quotes", body: strings.Repeat(`"ă🔥`, 1200)},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			sender := &fakeFCMSender{}
+			h := NewHandler(Config{Secret: "super-secret"}, sender)
+
+			payload, _ := json.Marshal(map[string]string{
+				"title":  "Disk Full",
+				"body":   tc.body,
+				"source": "gatus",
+				"url":    "https://gatus.example.com/endpoints/nas",
+			})
+			req := httptest.NewRequest(http.MethodPost, "/notify", strings.NewReader(string(payload)))
+			req.Header.Set("Authorization", "Bearer super-secret")
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusOK {
+				t.Fatalf("expected 200, got %d (%s)", rec.Code, rec.Body.String())
+			}
+			msg := sender.messages[0]
+			gotBody := msg.Data["body"]
+			if !strings.HasSuffix(gotBody, "…") {
+				t.Errorf("expected truncated body to end with '…', got tail %q", gotBody[max(0, len(gotBody)-10):])
+			}
+			if !utf8.ValidString(gotBody) {
+				t.Errorf("truncated body is not valid UTF-8")
+			}
+
+			raw, err := json.Marshal(msg.Data)
+			if err != nil {
+				t.Fatalf("marshal data: %v", err)
+			}
+			if len(raw) > 4096 {
+				t.Errorf("serialized data payload %d bytes exceeds 4096", len(raw))
+			}
+			if len(raw) < 3900 {
+				t.Errorf("serialized data payload %d bytes was over-truncated", len(raw))
+			}
+		})
+	}
+}
+
+func TestLoadConfig_RequiresSecretAndCredentialsAndAppliesDefaults(t *testing.T) {
+	_, _, err := loadConfig(func(k string) string {
+		if k == "FIREBASE_CREDENTIALS_FILE" {
+			return "/tmp/sa.json"
+		}
+		return ""
+	})
+	if err == nil || !strings.Contains(err.Error(), "TING_SECRET") {
+		t.Fatalf("expected TING_SECRET error, got %v", err)
+	}
+
+	_, _, err = loadConfig(func(k string) string {
+		if k == "TING_SECRET" {
+			return "sec"
+		}
+		return ""
+	})
+	if err == nil || !strings.Contains(err.Error(), "FIREBASE_CREDENTIALS_FILE") {
+		t.Fatalf("expected FIREBASE_CREDENTIALS_FILE error, got %v", err)
+	}
+
+	cfg, creds, err := loadConfig(func(k string) string {
+		switch k {
+		case "TING_SECRET":
+			return "sec"
+		case "FIREBASE_CREDENTIALS_FILE":
+			return "/tmp/sa.json"
+		default:
+			return ""
+		}
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if cfg.Topic != "alerts" || cfg.Port != "8080" || creds != "/tmp/sa.json" {
+		t.Fatalf("unexpected config: %+v creds=%q", cfg, creds)
+	}
+}
