@@ -50,8 +50,8 @@ jobs:
           images: ghcr.io/${{ github.repository }}
           tags: |
             type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=raw,value=latest
+            type=semver,pattern={{major}}.{{minor}},enable=${{ !contains(github.ref_name, '-') }}
+            type=raw,value=latest,enable=${{ !contains(github.ref_name, '-') }}
 
       - name: Build and push multi-arch Docker image
         uses: docker/build-push-action@v6
@@ -68,4 +68,5 @@ jobs:
           files: |
             dist/ting-server-linux-amd64
             dist/ting-server-linux-arm64
+          prerelease: ${{ contains(github.ref_name, '-') }}
           generate_release_notes: true
