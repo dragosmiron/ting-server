@@ -421,3 +421,104 @@ func TestNotify_ImageURLSerializationAnd4KBBudget(t *testing.T) {
 		}
 	})
 }
+
+func TestNotify_DedupeKeyAndClearSerializationAnd4KBBudget(t *testing.T) {
+	t.Run("serializes optional dedupe_key and clear=true to FCM data map", func(t *testing.T) {
+		sender := &fakeFCMSender{}
+		h := NewHandler(Config{Secret: "super-secret"}, sender)
+
+		body := `{"title":"Disk Full","body":"Resolved","dedupe_key":"disk-neo2","clear":true}`
+		req := httptest.NewRequest(http.MethodPost, "/notify", strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer super-secret")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d (%s)", rec.Code, rec.Body.String())
+		}
+		if len(sender.messages) != 1 {
+			t.Fatalf("expected 1 sent message, got %d", len(sender.messages))
+		}
+		data := sender.messages[0].Data
+		if data["dedupe_key"] != "disk-neo2" {
+			t.Errorf("expected data[dedupe_key] = %q, got %q", "disk-neo2", data["dedupe_key"])
+		}
+		if data["clear"] != "true" {
+			t.Errorf("expected data[clear] = %q, got %q", "true", data["clear"])
+		}
+	})
+
+	t.Run("omits dedupe_key and clear when empty or false", func(t *testing.T) {
+		sender := &fakeFCMSender{}
+		h := NewHandler(Config{Secret: "super-secret"}, sender)
+
+		req := httptest.NewRequest(http.MethodPost, "/notify", strings.NewReader(`{"title":"Ping","clear":false}`))
+		req.Header.Set("Authorization", "Bearer super-secret")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d (%s)", rec.Code, rec.Body.String())
+		}
+		data := sender.messages[0].Data
+		if _, exists := data["dedupe_key"]; exists {
+			t.Errorf("expected data[dedupe_key] to be omitted when empty, got %q", data["dedupe_key"])
+		}
+		if _, exists := data["clear"]; exists {
+			t.Errorf("expected data[clear] to be omitted when false, got %q", data["clear"])
+		}
+	})
+
+	t.Run("rejects oversized dedupe_key exceeding 4096 bytes", func(t *testing.T) {
+		sender := &fakeFCMSender{}
+		h := NewHandler(Config{Secret: "super-secret"}, sender)
+
+		payload, _ := json.Marshal(map[string]any{
+			"title":      "Alert",
+			"dedupe_key": strings.Repeat("k", 4100),
+		})
+		req := httptest.NewRequest(http.MethodPost, "/notify", strings.NewReader(string(payload)))
+		req.Header.Set("Authorization", "Bearer super-secret")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400, got %d (%s)", rec.Code, rec.Body.String())
+		}
+		if len(sender.messages) != 0 {
+			t.Fatalf("expected 0 sent messages, got %d", len(sender.messages))
+		}
+	})
+
+	t.Run("truncates body to fit dedupe_key and clear within 4096 bytes", func(t *testing.T) {
+		sender := &fakeFCMSender{}
+		h := NewHandler(Config{Secret: "super-secret"}, sender)
+
+		dedupeKey := "incident-" + strings.Repeat("x", 500)
+		payload, _ := json.Marshal(map[string]any{
+			"title":      "Incident",
+			"body":       strings.Repeat("b", 4000),
+			"dedupe_key": dedupeKey,
+			"clear":      true,
+		})
+		req := httptest.NewRequest(http.MethodPost, "/notify", strings.NewReader(string(payload)))
+		req.Header.Set("Authorization", "Bearer super-secret")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d (%s)", rec.Code, rec.Body.String())
+		}
+		msg := sender.messages[0]
+		if msg.Data["dedupe_key"] != dedupeKey {
+			t.Errorf("expected dedupe_key preserved")
+		}
+		if msg.Data["clear"] != "true" {
+			t.Errorf("expected clear preserved")
+		}
+		raw, _ := json.Marshal(msg.Data)
+		if len(raw) > 4096 {
+			t.Errorf("expected <= 4096 bytes, got %d", len(raw))
+		}
+	})
+}

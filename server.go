@@ -31,12 +31,14 @@ type FCMSender interface {
 }
 
 type Alert struct {
-	Title    string `json:"title"`
-	Body     string `json:"body"`
-	Priority string `json:"priority"`
-	Source   string `json:"source"`
-	URL      string `json:"url"`
-	Image    string `json:"image"`
+	Title     string `json:"title"`
+	Body      string `json:"body"`
+	Priority  string `json:"priority"`
+	Source    string `json:"source"`
+	URL       string `json:"url"`
+	Image     string `json:"image"`
+	DedupeKey string `json:"dedupe_key"`
+	Clear     bool   `json:"clear"`
 }
 
 func NewHandler(cfg Config, sender FCMSender) http.Handler {
@@ -88,6 +90,12 @@ func NewHandler(cfg Config, sender FCMSender) http.Handler {
 		}
 		if alert.Image != "" {
 			data["image"] = alert.Image
+		}
+		if alert.DedupeKey != "" {
+			data["dedupe_key"] = alert.DedupeKey
+		}
+		if alert.Clear {
+			data["clear"] = "true"
 		}
 		if !fitDataLimit(data, 4096) {
 			http.Error(w, "alert payload exceeds 4096 bytes", http.StatusBadRequest)
