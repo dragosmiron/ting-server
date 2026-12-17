@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -135,6 +136,7 @@ func TestNotify_RejectsMalformedJSONAndUnknownPriority(t *testing.T) {
 		body string
 	}{
 		{name: "empty body", body: ""},
+		{name: "null json", body: "null"},
 		{name: "invalid json", body: "{not json"},
 		{name: "trailing json", body: `{"title":"a"}{"title":"b"}`},
 		{name: "unknown field", body: `{"title":"a","message":"apprise"}`},
@@ -279,4 +281,54 @@ func TestLoadConfig_RequiresSecretAndCredentialsAndAppliesDefaults(t *testing.T)
 	if cfg.Topic != "alerts" || cfg.Port != "8080" || creds != "/tmp/sa.json" {
 		t.Fatalf("unexpected config: %+v creds=%q", cfg, creds)
 	}
+}
+
+func TestNotify_RejectsEmptyServerSecretAndNonBodyOverflowAndUpstreamFailure(t *testing.T) {
+	t.Run("empty server secret fails closed", func(t *testing.T) {
+		sender := &fakeFCMSender{}
+		h := NewHandler(Config{Secret: ""}, sender)
+
+		req := httptest.NewRequest(http.MethodPost, "/notify", strings.NewReader(`{"title":"Hi"}`))
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("expected 401, got %d", rec.Code)
+		}
+	})
+
+	t.Run("non-body fields exceeding 4096 bytes return 400", func(t *testing.T) {
+		sender := &fakeFCMSender{}
+		h := NewHandler(Config{Secret: "super-secret"}, sender)
+
+		payload, _ := json.Marshal(map[string]string{
+			"title": strings.Repeat("T", 4100),
+			"body":  "short",
+		})
+		req := httptest.NewRequest(http.MethodPost, "/notify", strings.NewReader(string(payload)))
+		req.Header.Set("Authorization", "Bearer super-secret")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400, got %d", rec.Code)
+		}
+		if len(sender.messages) != 0 {
+			t.Fatalf("expected 0 sent messages, got %d", len(sender.messages))
+		}
+	})
+
+	t.Run("upstream fcm failure returns 502", func(t *testing.T) {
+		sender := &fakeFCMSender{err: errors.New("fcm down")}
+		h := NewHandler(Config{Secret: "super-secret"}, sender)
+
+		req := httptest.NewRequest(http.MethodPost, "/notify", strings.NewReader(`{"title":"Hi"}`))
+		req.Header.Set("Authorization", "Bearer super-secret")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusBadGateway {
+			t.Fatalf("expected 502, got %d", rec.Code)
+		}
+	})
 }

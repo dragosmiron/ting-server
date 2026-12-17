@@ -85,11 +85,6 @@ func NewHTTPFCMSender(credentialsPath string) (*HTTPFCMSender, error) {
 }
 
 func (s *HTTPFCMSender) Send(ctx context.Context, msg FCMMessage) error {
-	token, err := s.getToken(ctx)
-	if err != nil {
-		return fmt.Errorf("oauth2 token: %w", err)
-	}
-
 	payload, err := json.Marshal(struct {
 		Message FCMMessage `json:"message"`
 	}{Message: msg})
@@ -97,28 +92,47 @@ func (s *HTTPFCMSender) Send(ctx context.Context, msg FCMMessage) error {
 		return fmt.Errorf("marshal fcm message: %w", err)
 	}
 
+	for attempt := range 2 {
+		token, err := s.getToken(ctx)
+		if err != nil {
+			return fmt.Errorf("oauth2 token: %w", err)
+		}
+
+		status, body, err := s.postFCM(ctx, token, payload)
+		if err != nil {
+			return err
+		}
+		if status == http.StatusUnauthorized {
+			s.invalidateToken()
+			if attempt == 0 {
+				continue
+			}
+		}
+		if status < 200 || status >= 300 {
+			return fmt.Errorf("fcm returned %d: %s", status, strings.TrimSpace(string(body)))
+		}
+		return nil
+	}
+	return nil
+}
+
+func (s *HTTPFCMSender) postFCM(ctx context.Context, token string, payload []byte) (int, []byte, error) {
 	endpoint := fmt.Sprintf("%s/v1/projects/%s/messages:send", strings.TrimRight(s.fcmBaseURL, "/"), url.PathEscape(s.projectID))
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
 	if err != nil {
-		return err
+		return 0, nil, err
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Content-Type", "application/json")
 
 	resp, err := s.httpClient.Do(req)
 	if err != nil {
-		return fmt.Errorf("fcm request: %w", err)
+		return 0, nil, fmt.Errorf("fcm request: %w", err)
 	}
 	defer resp.Body.Close()
 
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-	if resp.StatusCode == http.StatusUnauthorized {
-		s.invalidateToken()
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("fcm returned %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
-	}
-	return nil
+	return resp.StatusCode, body, nil
 }
 
 func (s *HTTPFCMSender) invalidateToken() {

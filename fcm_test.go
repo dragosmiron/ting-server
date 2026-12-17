@@ -197,4 +197,64 @@ func TestNewHTTPFCMSender_RejectsMissingOrInvalidCredentials(t *testing.T) {
 	if _, err := NewHTTPFCMSender(badPath); err == nil {
 		t.Fatalf("expected error for incomplete service account JSON")
 	}
+
+	badKeyPath := filepath.Join(t.TempDir(), "bad-key.json")
+	if err := os.WriteFile(badKeyPath, []byte(`{"project_id":"p","client_email":"e@x","private_key":"not-pem"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewHTTPFCMSender(badKeyPath); err == nil {
+		t.Fatalf("expected error for invalid private_key PEM")
+	}
+}
+
+func TestHTTPFCMSender_RetriesOnceOn401AndErrorsOn500(t *testing.T) {
+	var tokenCalls atomic.Int32
+	var fcmCalls atomic.Int32
+
+	oauthSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := tokenCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"access_token": "tok-" + string(rune('0'+n)),
+			"expires_in":   3600,
+		})
+	}))
+	defer oauthSrv.Close()
+
+	fcmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := fcmCalls.Add(1)
+		if n == 1 {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":"invalid token"}`))
+			return
+		}
+		if n == 2 {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"name":"projects/ting-test/messages/2"}`))
+			return
+		}
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`internal error`))
+	}))
+	defer fcmSrv.Close()
+
+	credsPath, _ := writeTestServiceAccount(t, t.TempDir(), "ting-test", oauthSrv.URL)
+	sender, err := NewHTTPFCMSender(credsPath)
+	if err != nil {
+		t.Fatalf("NewHTTPFCMSender: %v", err)
+	}
+	sender.fcmBaseURL = fcmSrv.URL
+
+	msg := FCMMessage{Topic: "alerts", Data: map[string]string{"title": "T"}, Android: AndroidConfig{Priority: "high"}}
+	if err := sender.Send(context.Background(), msg); err != nil {
+		t.Fatalf("expected 401 retry to succeed, got %v", err)
+	}
+	if tokenCalls.Load() != 2 || fcmCalls.Load() != 2 {
+		t.Fatalf("expected 2 token calls and 2 fcm calls, got token=%d fcm=%d", tokenCalls.Load(), fcmCalls.Load())
+	}
+
+	err = sender.Send(context.Background(), msg)
+	if err == nil || !strings.Contains(err.Error(), "500") {
+		t.Fatalf("expected 500 error on third call, got %v", err)
+	}
 }

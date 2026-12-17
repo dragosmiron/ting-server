@@ -55,10 +55,10 @@ func NewHandler(cfg Config, sender FCMSender) http.Handler {
 			return
 		}
 
-		var alert Alert
+		var alert *Alert
 		dec := json.NewDecoder(io.LimitReader(r.Body, 1<<20))
 		dec.DisallowUnknownFields()
-		if err := dec.Decode(&alert); err != nil {
+		if err := dec.Decode(&alert); err != nil || alert == nil {
 			http.Error(w, "invalid json", http.StatusBadRequest)
 			return
 		}
