@@ -1,5 +1,7 @@
 # ting-server
 
+> **Work in progress:** This project is under active early development.
+
 Lightweight Go HTTP-to-FCM relay for self-hosted homelab alerting. Accepts simple static-token webhooks (Gatus, `curl`, cron scripts) and forwards `data`-only, high-priority pushes to Google Firebase Cloud Messaging (FCM) HTTP v1 using your own Firebase Service Account.
 
 Pair with [ting-app](https://github.com/dragosmiron/ting-app) on Android under a **Bring-Your-Own-Firebase (BYOF)** setup: zero central server, ~0% battery overhead, and reliable Doze-mode delivery without battery optimization exemptions.
