@@ -51,6 +51,9 @@ func main() {
 		Addr:              ":" + cfg.Port,
 		Handler:           NewHandler(cfg, sender),
 		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      20 * time.Second,
+		IdleTimeout:       60 * time.Second,
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)

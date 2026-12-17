@@ -5,6 +5,7 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"io"
+	"log"
 	"net/http"
 	"strings"
 )
@@ -95,6 +96,7 @@ func NewHandler(cfg Config, sender FCMSender) http.Handler {
 			Android: AndroidConfig{Priority: "high"},
 		}
 		if err := sender.Send(r.Context(), msg); err != nil {
+			log.Printf("send alert failed: %v", err)
 			http.Error(w, "failed to send alert", http.StatusBadGateway)
 			return
 		}
