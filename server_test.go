@@ -332,3 +332,92 @@ func TestNotify_RejectsEmptyServerSecretAndNonBodyOverflowAndUpstreamFailure(t *
 		}
 	})
 }
+
+func TestNotify_ImageURLSerializationAnd4KBBudget(t *testing.T) {
+	t.Run("serializes optional image URL to FCM data map", func(t *testing.T) {
+		sender := &fakeFCMSender{}
+		h := NewHandler(Config{Secret: "super-secret"}, sender)
+
+		body := `{"title":"Snapshot","body":"Motion detected","image":"https://cam.example.com/snap.jpg"}`
+		req := httptest.NewRequest(http.MethodPost, "/notify", strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer super-secret")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d (%s)", rec.Code, rec.Body.String())
+		}
+		if len(sender.messages) != 1 {
+			t.Fatalf("expected 1 sent message, got %d", len(sender.messages))
+		}
+		if got := sender.messages[0].Data["image"]; got != "https://cam.example.com/snap.jpg" {
+			t.Errorf("expected data[image] = %q, got %q", "https://cam.example.com/snap.jpg", got)
+		}
+	})
+
+	t.Run("omits image key when not provided", func(t *testing.T) {
+		sender := &fakeFCMSender{}
+		h := NewHandler(Config{Secret: "super-secret"}, sender)
+
+		req := httptest.NewRequest(http.MethodPost, "/notify", strings.NewReader(`{"title":"Ping"}`))
+		req.Header.Set("Authorization", "Bearer super-secret")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d", rec.Code)
+		}
+		if _, exists := sender.messages[0].Data["image"]; exists {
+			t.Errorf("expected data[image] to be omitted when empty, got %q", sender.messages[0].Data["image"])
+		}
+	})
+
+	t.Run("rejects oversized image exceeding 4096 bytes", func(t *testing.T) {
+		sender := &fakeFCMSender{}
+		h := NewHandler(Config{Secret: "super-secret"}, sender)
+
+		payload, _ := json.Marshal(map[string]string{
+			"title": "Snapshot",
+			"image": "https://cam.example.com/" + strings.Repeat("a", 4100),
+		})
+		req := httptest.NewRequest(http.MethodPost, "/notify", strings.NewReader(string(payload)))
+		req.Header.Set("Authorization", "Bearer super-secret")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400, got %d (%s)", rec.Code, rec.Body.String())
+		}
+		if len(sender.messages) != 0 {
+			t.Fatalf("expected 0 sent messages, got %d", len(sender.messages))
+		}
+	})
+
+	t.Run("truncates body to fit image within 4096 bytes", func(t *testing.T) {
+		sender := &fakeFCMSender{}
+		h := NewHandler(Config{Secret: "super-secret"}, sender)
+
+		imgURL := "https://cam.example.com/" + strings.Repeat("x", 500)
+		payload, _ := json.Marshal(map[string]string{
+			"title": "Snapshot",
+			"body":  strings.Repeat("b", 4000),
+			"image": imgURL,
+		})
+		req := httptest.NewRequest(http.MethodPost, "/notify", strings.NewReader(string(payload)))
+		req.Header.Set("Authorization", "Bearer super-secret")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d (%s)", rec.Code, rec.Body.String())
+		}
+		msg := sender.messages[0]
+		if msg.Data["image"] != imgURL {
+			t.Errorf("expected image URL preserved")
+		}
+		raw, _ := json.Marshal(msg.Data)
+		if len(raw) > 4096 {
+			t.Errorf("expected <= 4096 bytes, got %d", len(raw))
+		}
+	})
+}

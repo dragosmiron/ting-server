@@ -36,6 +36,7 @@ type Alert struct {
 	Priority string `json:"priority"`
 	Source   string `json:"source"`
 	URL      string `json:"url"`
+	Image    string `json:"image"`
 }
 
 func NewHandler(cfg Config, sender FCMSender) http.Handler {
@@ -84,6 +85,9 @@ func NewHandler(cfg Config, sender FCMSender) http.Handler {
 			"priority": alert.Priority,
 			"source":   alert.Source,
 			"url":      alert.URL,
+		}
+		if alert.Image != "" {
+			data["image"] = alert.Image
 		}
 		if !fitDataLimit(data, 4096) {
 			http.Error(w, "alert payload exceeds 4096 bytes", http.StatusBadRequest)
