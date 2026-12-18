@@ -31,7 +31,7 @@ func loadConfig(getenv func(string) string) (Config, string, error) {
 		return Config{}, "", errors.New("missing required environment variable: FIREBASE_CREDENTIALS_FILE")
 	}
 
-	raw, err := os.ReadFile(configPath)
+	raw, err := os.ReadFile(configPath) // #nosec G304 -- path is the operator-configured TING_CONFIG file
 	if err != nil {
 		return Config{}, "", fmt.Errorf("read TING_CONFIG %s: %w", configPath, err)
 	}
