@@ -742,56 +742,48 @@ func TestGotifyMessage_PayloadMappingAndResponse(t *testing.T) {
 }
 
 func TestNotify_TopicOverrideFallbackAndValidation(t *testing.T) {
-	t.Run("falls back to configured topic when omitted", func(t *testing.T) {
-		sender := &fakeFCMSender{}
-		h := NewHandler(Config{Secret: "super-secret", Topic: "homelab"}, sender)
+	for _, tc := range []struct {
+		name      string
+		target    string
+		body      string
+		wantTopic string
+	}{
+		{
+			name:      "falls back to configured topic when omitted",
+			target:    "/notify",
+			body:      `{"title":"Hi"}`,
+			wantTopic: "homelab",
+		},
+		{
+			name:      "JSON topic overrides default topic",
+			target:    "/notify",
+			body:      `{"title":"Hi","topic":"proxmox-01_prod.eu~%20"}`,
+			wantTopic: "proxmox-01_prod.eu~%20",
+		},
+		{
+			name:      "query topic overrides default topic",
+			target:    "/notify?topic=backups",
+			body:      `{"title":"Hi"}`,
+			wantTopic: "backups",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sender := &fakeFCMSender{}
+			h := NewHandler(Config{Secret: "super-secret", Topic: "homelab"}, sender)
 
-		req := httptest.NewRequest(http.MethodPost, "/notify", strings.NewReader(`{"title":"Hi"}`))
-		req.Header.Set("Authorization", "Bearer super-secret")
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, req)
+			req := httptest.NewRequest(http.MethodPost, tc.target, strings.NewReader(tc.body))
+			req.Header.Set("Authorization", "Bearer super-secret")
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
 
-		if rec.Code != http.StatusOK {
-			t.Fatalf("expected 200, got %d (%s)", rec.Code, rec.Body.String())
-		}
-		if sender.messages[0].Topic != "homelab" {
-			t.Errorf("expected topic 'homelab', got %q", sender.messages[0].Topic)
-		}
-	})
-
-	t.Run("JSON topic overrides default topic", func(t *testing.T) {
-		sender := &fakeFCMSender{}
-		h := NewHandler(Config{Secret: "super-secret", Topic: "homelab"}, sender)
-
-		req := httptest.NewRequest(http.MethodPost, "/notify", strings.NewReader(`{"title":"Hi","topic":"proxmox-01_prod.eu~%20"}`))
-		req.Header.Set("Authorization", "Bearer super-secret")
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, req)
-
-		if rec.Code != http.StatusOK {
-			t.Fatalf("expected 200, got %d (%s)", rec.Code, rec.Body.String())
-		}
-		if sender.messages[0].Topic != "proxmox-01_prod.eu~%20" {
-			t.Errorf("expected topic 'proxmox-01_prod.eu~%%20', got %q", sender.messages[0].Topic)
-		}
-	})
-
-	t.Run("query topic overrides default topic", func(t *testing.T) {
-		sender := &fakeFCMSender{}
-		h := NewHandler(Config{Secret: "super-secret", Topic: "homelab"}, sender)
-
-		req := httptest.NewRequest(http.MethodPost, "/notify?topic=backups", strings.NewReader(`{"title":"Hi"}`))
-		req.Header.Set("Authorization", "Bearer super-secret")
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, req)
-
-		if rec.Code != http.StatusOK {
-			t.Fatalf("expected 200, got %d (%s)", rec.Code, rec.Body.String())
-		}
-		if sender.messages[0].Topic != "backups" {
-			t.Errorf("expected topic 'backups', got %q", sender.messages[0].Topic)
-		}
-	})
+			if rec.Code != http.StatusOK {
+				t.Fatalf("expected 200, got %d (%s)", rec.Code, rec.Body.String())
+			}
+			if sender.messages[0].Topic != tc.wantTopic {
+				t.Errorf("expected topic %q, got %q", tc.wantTopic, sender.messages[0].Topic)
+			}
+		})
+	}
 
 	for _, tc := range []struct {
 		name   string
