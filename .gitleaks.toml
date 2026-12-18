@@ -1,0 +1,15 @@
+title = "ting-server Gitleaks configuration"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Allow synthetic test secrets in Go unit tests"
+condition = "AND"
+paths = [
+  '''_test\.go$''',
+]
+regexes = [
+  '''super-secret''',
+  '''c2VjcmV0''',
+]

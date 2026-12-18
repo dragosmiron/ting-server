@@ -24,7 +24,7 @@ import (
 
 const (
 	defaultFCMBaseURL = "https://fcm.googleapis.com"
-	defaultTokenURI   = "https://oauth2.googleapis.com/token"
+	defaultTokenURI   = "https://oauth2.googleapis.com/token" //nolint:gosec // public OAuth2 token endpoint URL
 	fcmScope          = "https://www.googleapis.com/auth/firebase.messaging"
 )
 
@@ -50,7 +50,7 @@ type HTTPFCMSender struct {
 }
 
 func NewHTTPFCMSender(credentialsPath string) (*HTTPFCMSender, error) {
-	raw, err := os.ReadFile(credentialsPath)
+	raw, err := os.ReadFile(credentialsPath) //nolint:gosec // path is operator-configured via GOOGLE_APPLICATION_CREDENTIALS
 	if err != nil {
 		return nil, fmt.Errorf("read firebase credentials %q: %w", credentialsPath, err)
 	}
@@ -118,18 +118,18 @@ func (s *HTTPFCMSender) Send(ctx context.Context, msg FCMMessage) error {
 
 func (s *HTTPFCMSender) postFCM(ctx context.Context, token string, payload []byte) (int, []byte, error) {
 	endpoint := fmt.Sprintf("%s/v1/projects/%s/messages:send", strings.TrimRight(s.fcmBaseURL, "/"), url.PathEscape(s.projectID))
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload)) //nolint:gosec // endpoint is operator-configured FCM base URL
 	if err != nil {
 		return 0, nil, err
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Content-Type", "application/json")
 
-	resp, err := s.httpClient.Do(req)
+	resp, err := s.httpClient.Do(req) //nolint:gosec // endpoint is operator-configured FCM base URL
 	if err != nil {
 		return 0, nil, fmt.Errorf("fcm request: %w", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 	return resp.StatusCode, body, nil
@@ -162,17 +162,17 @@ func (s *HTTPFCMSender) getToken(ctx context.Context) (string, error) {
 		"grant_type": {"urn:ietf:params:oauth:grant-type:jwt-bearer"},
 		"assertion":  {jwt},
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.tokenURI, strings.NewReader(form.Encode()))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.tokenURI, strings.NewReader(form.Encode())) //nolint:gosec // tokenURI comes from operator's service account JSON
 	if err != nil {
 		return "", err
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 
-	resp, err := s.httpClient.Do(req)
+	resp, err := s.httpClient.Do(req) //nolint:gosec // tokenURI comes from operator's service account JSON
 	if err != nil {
 		return "", err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 16384))
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {

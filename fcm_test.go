@@ -10,6 +10,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -110,7 +111,7 @@ func TestHTTPFCMSender_OAuth2TokenCachingRefreshAndSend(t *testing.T) {
 
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"access_token": "tok-" + string(rune('0'+n)),
+			"access_token": fmt.Sprintf("tok-%d", n),
 			"expires_in":   3600,
 			"token_type":   "Bearer",
 		})
@@ -215,7 +216,7 @@ func TestHTTPFCMSender_RetriesOnceOn401AndErrorsOn500(t *testing.T) {
 		n := tokenCalls.Add(1)
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"access_token": "tok-" + string(rune('0'+n)),
+			"access_token": fmt.Sprintf("tok-%d", n),
 			"expires_in":   3600,
 		})
 	}))
