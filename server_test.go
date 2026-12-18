@@ -140,7 +140,7 @@ func TestNotify_RejectsMalformedJSONAndUnknownPriority(t *testing.T) {
 		{name: "invalid json", body: "{not json"},
 		{name: "trailing json", body: `{"title":"a"}{"title":"b"}`},
 		{name: "unknown field", body: `{"title":"a","message":"apprise"}`},
-		{name: "unknown priority", body: `{"title":"a","priority":"urgent"}`},
+		{name: "unknown priority", body: `{"title":"a","priority":"critical"}`},
 		{name: "uppercase priority", body: `{"title":"a","priority":"HIGH"}`},
 	}
 
@@ -165,7 +165,7 @@ func TestNotify_RejectsMalformedJSONAndUnknownPriority(t *testing.T) {
 }
 
 func TestNotify_CustomTopicAndExplicitPriorities(t *testing.T) {
-	for _, prio := range []string{"low", "normal", "high"} {
+	for _, prio := range []string{"low", "normal", "high", "urgent"} {
 		t.Run("priority_"+prio, func(t *testing.T) {
 			sender := &fakeFCMSender{}
 			h := NewHandler(Config{Secret: "super-secret", Topic: "homelab-alerts"}, sender)
@@ -521,4 +521,305 @@ func TestNotify_DedupeKeyAndClearSerializationAnd4KBBudget(t *testing.T) {
 			t.Errorf("expected <= 4096 bytes, got %d", len(raw))
 		}
 	})
+}
+
+func TestGotifyMessage_Auth(t *testing.T) {
+	t.Run("accepts Bearer, X-Gotify-Key, and query token", func(t *testing.T) {
+		cases := []struct {
+			name   string
+			target string
+			header string
+			value  string
+		}{
+			{name: "bearer", target: "/gotify/message", header: "Authorization", value: "Bearer super-secret"},
+			{name: "x-gotify-key", target: "/gotify/message", header: "X-Gotify-Key", value: "super-secret"},
+			{name: "query token", target: "/gotify/message?token=super-secret"},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				sender := &fakeFCMSender{}
+				h := NewHandler(Config{Secret: "super-secret"}, sender)
+
+				req := httptest.NewRequest(http.MethodPost, tc.target, strings.NewReader(`{"title":"Proxmox","message":"Backup ok"}`))
+				if tc.header != "" {
+					req.Header.Set(tc.header, tc.value)
+				}
+				rec := httptest.NewRecorder()
+				h.ServeHTTP(rec, req)
+
+				if rec.Code != http.StatusOK {
+					t.Fatalf("expected 200, got %d (%s)", rec.Code, rec.Body.String())
+				}
+				if len(sender.messages) != 1 {
+					t.Fatalf("expected 1 sent message, got %d", len(sender.messages))
+				}
+			})
+		}
+	})
+
+	t.Run("rejects missing or invalid credentials", func(t *testing.T) {
+		cases := []struct {
+			name   string
+			target string
+			header string
+			value  string
+		}{
+			{name: "no credentials", target: "/gotify/message"},
+			{name: "wrong bearer", target: "/gotify/message", header: "Authorization", value: "Bearer wrong"},
+			{name: "wrong x-gotify-key", target: "/gotify/message", header: "X-Gotify-Key", value: "wrong"},
+			{name: "wrong query token", target: "/gotify/message?token=wrong"},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				sender := &fakeFCMSender{}
+				h := NewHandler(Config{Secret: "super-secret"}, sender)
+
+				req := httptest.NewRequest(http.MethodPost, tc.target, strings.NewReader(`{"title":"Hi"}`))
+				if tc.header != "" {
+					req.Header.Set(tc.header, tc.value)
+				}
+				rec := httptest.NewRecorder()
+				h.ServeHTTP(rec, req)
+
+				if rec.Code != http.StatusUnauthorized {
+					t.Fatalf("expected 401, got %d", rec.Code)
+				}
+				if len(sender.messages) != 0 {
+					t.Fatalf("expected 0 sent messages, got %d", len(sender.messages))
+				}
+			})
+		}
+	})
+}
+
+func TestGotifyMessage_PayloadMappingAndResponse(t *testing.T) {
+	t.Run("decodes Gotify payload, ignores unknown fields, extracts extras, and returns Gotify JSON", func(t *testing.T) {
+		sender := &fakeFCMSender{}
+		h := NewHandler(Config{Secret: "super-secret", Topic: "homelab"}, sender)
+
+		body := `{
+			"title": "Proxmox Backup",
+			"message": "vzdump 101 completed",
+			"priority": 7,
+			"appid": 42,
+			"date": "2026-12-18T10:00:00Z",
+			"extras": {
+				"client::display": {"contentType": "text/markdown"},
+				"client::notification": {
+					"click": {"url": "https://pve.example.com/101"},
+					"bigImageUrl": "https://pve.example.com/chart.png"
+				}
+			}
+		}`
+		req := httptest.NewRequest(http.MethodPost, "/gotify/message", strings.NewReader(body))
+		req.Header.Set("X-Gotify-Key", "super-secret")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d (%s)", rec.Code, rec.Body.String())
+		}
+		if len(sender.messages) != 1 {
+			t.Fatalf("expected 1 sent message, got %d", len(sender.messages))
+		}
+
+		msg := sender.messages[0]
+		if msg.Topic != "homelab" {
+			t.Errorf("expected topic 'homelab', got %q", msg.Topic)
+		}
+		if msg.Data["title"] != "Proxmox Backup" {
+			t.Errorf("unexpected title: %q", msg.Data["title"])
+		}
+		if msg.Data["body"] != "vzdump 101 completed" {
+			t.Errorf("unexpected body: %q", msg.Data["body"])
+		}
+		if msg.Data["priority"] != "high" {
+			t.Errorf("expected priority 'high', got %q", msg.Data["priority"])
+		}
+		if msg.Data["source"] != "gotify" {
+			t.Errorf("expected source 'gotify', got %q", msg.Data["source"])
+		}
+		if msg.Data["url"] != "https://pve.example.com/101" {
+			t.Errorf("unexpected url: %q", msg.Data["url"])
+		}
+		if msg.Data["image"] != "https://pve.example.com/chart.png" {
+			t.Errorf("unexpected image: %q", msg.Data["image"])
+		}
+
+		var resp struct {
+			ID       int    `json:"id"`
+			AppID    int    `json:"appid"`
+			Title    string `json:"title"`
+			Message  string `json:"message"`
+			Priority int    `json:"priority"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("unmarshal response: %v", err)
+		}
+		if resp.ID == 0 || resp.AppID == 0 {
+			t.Errorf("expected non-zero id and appid, got id=%d appid=%d", resp.ID, resp.AppID)
+		}
+		if resp.Title != "Proxmox Backup" || resp.Message != "vzdump 101 completed" || resp.Priority != 7 {
+			t.Errorf("unexpected response body: %+v", resp)
+		}
+	})
+
+	t.Run("maps Gotify numeric priority buckets", func(t *testing.T) {
+		cases := []struct {
+			name string
+			body string
+			want string
+		}{
+			{name: "omitted", body: `{"title":"T"}`, want: "normal"},
+			{name: "0 -> low", body: `{"title":"T","priority":0}`, want: "low"},
+			{name: "3 -> low", body: `{"title":"T","priority":3}`, want: "low"},
+			{name: "4 -> normal", body: `{"title":"T","priority":4}`, want: "normal"},
+			{name: "6 -> normal", body: `{"title":"T","priority":6}`, want: "normal"},
+			{name: "7 -> high", body: `{"title":"T","priority":7}`, want: "high"},
+			{name: "8 -> high", body: `{"title":"T","priority":8}`, want: "high"},
+			{name: "9 -> urgent", body: `{"title":"T","priority":9}`, want: "urgent"},
+			{name: "10 -> urgent", body: `{"title":"T","priority":10}`, want: "urgent"},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				sender := &fakeFCMSender{}
+				h := NewHandler(Config{Secret: "super-secret"}, sender)
+
+				req := httptest.NewRequest(http.MethodPost, "/gotify/message", strings.NewReader(tc.body))
+				req.Header.Set("Authorization", "Bearer super-secret")
+				rec := httptest.NewRecorder()
+				h.ServeHTTP(rec, req)
+
+				if rec.Code != http.StatusOK {
+					t.Fatalf("expected 200, got %d (%s)", rec.Code, rec.Body.String())
+				}
+				if got := sender.messages[0].Data["priority"]; got != tc.want {
+					t.Errorf("expected priority %q, got %q", tc.want, got)
+				}
+			})
+		}
+	})
+
+	t.Run("allows empty message and supports ?source= override", func(t *testing.T) {
+		sender := &fakeFCMSender{}
+		h := NewHandler(Config{Secret: "super-secret"}, sender)
+
+		req := httptest.NewRequest(http.MethodPost, "/gotify/message?source=proxmox", strings.NewReader(`{"title":"Ping"}`))
+		req.Header.Set("Authorization", "Bearer super-secret")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d (%s)", rec.Code, rec.Body.String())
+		}
+		msg := sender.messages[0]
+		if msg.Data["source"] != "proxmox" {
+			t.Errorf("expected source 'proxmox', got %q", msg.Data["source"])
+		}
+		if msg.Data["body"] != "" {
+			t.Errorf("expected empty body, got %q", msg.Data["body"])
+		}
+	})
+
+	t.Run("rejects malformed JSON with 400", func(t *testing.T) {
+		for _, body := range []string{"", "null", "{bad", `{"title":"a"}{"title":"b"}`} {
+			sender := &fakeFCMSender{}
+			h := NewHandler(Config{Secret: "super-secret"}, sender)
+
+			req := httptest.NewRequest(http.MethodPost, "/gotify/message", strings.NewReader(body))
+			req.Header.Set("Authorization", "Bearer super-secret")
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("expected 400 for %q, got %d", body, rec.Code)
+			}
+			if len(sender.messages) != 0 {
+				t.Fatalf("expected 0 sent messages, got %d", len(sender.messages))
+			}
+		}
+	})
+}
+
+func TestNotify_TopicOverrideFallbackAndValidation(t *testing.T) {
+	t.Run("falls back to configured topic when omitted", func(t *testing.T) {
+		sender := &fakeFCMSender{}
+		h := NewHandler(Config{Secret: "super-secret", Topic: "homelab"}, sender)
+
+		req := httptest.NewRequest(http.MethodPost, "/notify", strings.NewReader(`{"title":"Hi"}`))
+		req.Header.Set("Authorization", "Bearer super-secret")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d (%s)", rec.Code, rec.Body.String())
+		}
+		if sender.messages[0].Topic != "homelab" {
+			t.Errorf("expected topic 'homelab', got %q", sender.messages[0].Topic)
+		}
+	})
+
+	t.Run("JSON topic overrides default topic", func(t *testing.T) {
+		sender := &fakeFCMSender{}
+		h := NewHandler(Config{Secret: "super-secret", Topic: "homelab"}, sender)
+
+		req := httptest.NewRequest(http.MethodPost, "/notify", strings.NewReader(`{"title":"Hi","topic":"proxmox-01_prod.eu~%20"}`))
+		req.Header.Set("Authorization", "Bearer super-secret")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d (%s)", rec.Code, rec.Body.String())
+		}
+		if sender.messages[0].Topic != "proxmox-01_prod.eu~%20" {
+			t.Errorf("expected topic 'proxmox-01_prod.eu~%%20', got %q", sender.messages[0].Topic)
+		}
+	})
+
+	t.Run("query topic overrides default topic", func(t *testing.T) {
+		sender := &fakeFCMSender{}
+		h := NewHandler(Config{Secret: "super-secret", Topic: "homelab"}, sender)
+
+		req := httptest.NewRequest(http.MethodPost, "/notify?topic=backups", strings.NewReader(`{"title":"Hi"}`))
+		req.Header.Set("Authorization", "Bearer super-secret")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d (%s)", rec.Code, rec.Body.String())
+		}
+		if sender.messages[0].Topic != "backups" {
+			t.Errorf("expected topic 'backups', got %q", sender.messages[0].Topic)
+		}
+	})
+
+	for _, tc := range []struct {
+		name   string
+		target string
+		body   string
+	}{
+		{name: "slash in JSON topic", target: "/notify", body: `{"title":"Hi","topic":"bad/topic"}`},
+		{name: "space in query topic", target: "/notify?topic=bad%20topic", body: `{"title":"Hi"}`},
+		{name: "over 900 chars", target: "/notify", body: `{"title":"Hi","topic":"` + strings.Repeat("a", 901) + `"}`},
+	} {
+		t.Run("rejects invalid topic: "+tc.name, func(t *testing.T) {
+			sender := &fakeFCMSender{}
+			h := NewHandler(Config{Secret: "super-secret"}, sender)
+
+			req := httptest.NewRequest(http.MethodPost, tc.target, strings.NewReader(tc.body))
+			req.Header.Set("Authorization", "Bearer super-secret")
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("expected 400, got %d (%s)", rec.Code, rec.Body.String())
+			}
+			if !strings.Contains(rec.Body.String(), "invalid topic") {
+				t.Errorf("expected body to contain 'invalid topic', got %q", rec.Body.String())
+			}
+			if len(sender.messages) != 0 {
+				t.Fatalf("expected 0 sent messages, got %d", len(sender.messages))
+			}
+		})
+	}
 }
