@@ -7,13 +7,14 @@ services:
     ports:
       - "${PORT:-8080}:${PORT:-8080}"
     environment:
-      # Required: static secret token for POST /notify (Bearer or ?token=)
-      TING_SECRET: "${TING_SECRET:?TING_SECRET must be set}"
+      # Required: path inside container to the Source/Token JSON config
+      TING_CONFIG: "/run/secrets/ting-config.json"
       # Required: path inside container to Firebase Service Account JSON
       FIREBASE_CREDENTIALS_FILE: "/run/secrets/service-account.json"
-      # Optional: single FCM Topic to publish Alerts to (default: alerts)
+      # Optional: default FCM Topic to publish Alerts to (default: alerts)
       FCM_TOPIC: "${FCM_TOPIC:-alerts}"
       # Optional: HTTP listen port (default: 8080)
       PORT: "${PORT:-8080}"
     volumes:
+      - ./ting-config.json:/run/secrets/ting-config.json:ro
       - ./service-account.json:/run/secrets/service-account.json:ro

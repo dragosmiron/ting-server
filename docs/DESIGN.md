@@ -1,7 +1,7 @@
 # ting-server Design Notes
 
 ## Goal
-A minimal, fast HTTP-to-FCM relay so homelab tools (Gatus on `neo2`, Apprise, `curl`, cron scripts) can push notifications using a simple static secret token, while `ting-server` handles Google's FCM HTTP v1 OAuth2 JWT signing.
+A minimal, fast HTTP-to-FCM relay so homelab tools (Gatus on `neo2`, Apprise, `curl`, cron scripts, Gotify clients) can push notifications with their own Token, while `ting-server` handles Google's FCM HTTP v1 OAuth2 JWT signing. Each Token is a named credential (Label + secret) linked to one or more server-registered Sources; an Alert's Source must be one of them, and the Token's Label is stamped on every Alert it sends. See `docs/adr/0005-source-registry-and-per-caller-tokens.md` at the workspace root.
 
 ## Tech Stack & Packaging
 - **Language:** Go
@@ -14,20 +14,28 @@ A minimal, fast HTTP-to-FCM relay so homelab tools (Gatus on `neo2`, Apprise, `c
 ## FCM HTTP v1 Requirements
 - Google shut down the static-key Legacy FCM API in June 2024; FCM HTTP v1 (`POST https://fcm.googleapis.com/v1/projects/<project_id>/messages:send`) requires OAuth2 Bearer tokens signed with the user's Firebase Service Account JSON.
 - `ting-server` caches/refreshes the OAuth2 token from `service-account.json` and sends **`data`-only** payloads with `android.priority: "high"` (grants Doze exemption on Android without disabling battery optimization).
-- **4 KB limit:** Validate/truncate oversized `body` fields cleanly before sending to FCM.
+- **4 KB limit:** Validate/truncate oversized `body` fields cleanly before sending; the stamped `label` counts against the budget.
 
-## Planned HTTP API
-- `GET /healthz` — returns `200 OK` for Gatus/healthchecks.
-- `POST /notify` — authenticated via `Authorization: Bearer <TING_SECRET>` (or `?token=<TING_SECRET>`):
+## Configuration
+- `TING_CONFIG` (required) points at a mounted read-only JSON file: `sources` (registered Source names) and `tokens` (`label`, `token`, `sources`; many-to-many with Sources). Unknown fields are ignored. Invalid config stops startup; changes apply on restart.
+- `FIREBASE_CREDENTIALS_FILE` (required), `FCM_TOPIC` (default `alerts`), and `PORT` (default `8080`) stay environment variables.
+- `TING_SECRET` is removed. Token secrets are any non-empty unique string; `openssl rand -hex 32` is the recommended generator.
+- **Token lifecycle:** rotate one caller by adding a new Token entry (same `label` allowed), switching the caller, deleting the old entry, and restarting `ting-server`; revoke by deleting the entry or unlinking its Sources and restarting. Other callers are unaffected.
+
+## HTTP API
+- `GET /healthz` — returns `200 OK` for Gatus/healthchecks; unauthenticated.
+- `POST /notify` — authenticated via `Authorization: Bearer <token>` or `?token=<token>`:
   ```json
   {
     "title": "Gatus: API Gateway",
     "body": "Health check failed (502)",
     "priority": "high",
-    "source": "gatus",
+    "source": "gatus/api",
     "url": "https://gatus.example.com"
   }
   ```
+  `source` comes from `?source=` > `X-Source` > body, percent-decoded once (query values arrive decoded from the HTTP stack; bad `%`-encoding anywhere → `400`), falling back to the Token's only linked Source. It must be a registered Source linked to the presenting Token: missing/malformed → `400`; unregistered or unlinked → `403`; unknown/missing/revoked Token → `401`.
+- `POST /gotify/message` — Gotify-shaped payload; `X-Gotify-Key`, `Bearer`, or `?token=` auth; Source from `?source=`/`X-Source` or the Token's only linked Source.
 
 ### Example Caller Integrations
 - **Gatus (`alerting.custom`):**
@@ -37,27 +45,27 @@ A minimal, fast HTTP-to-FCM relay so homelab tools (Gatus on `neo2`, Apprise, `c
       url: "http://ting-server:8080/notify"
       method: "POST"
       headers:
-        Authorization: "Bearer <TING_SECRET>"
+        Authorization: "Bearer <TOKEN>"
         Content-Type: "application/json"
       body: |
         {
           "title": "Gatus: [ENDPOINT_NAME] ([ALERT_TRIGGERED_OR_RESOLVED])",
           "body": "[ALERT_DESCRIPTION]",
-          "source": "gatus",
+          "source": "gatus/api",
           "priority": "high"
         }
   ```
-- **Apprise:** `json://ting-server:8080/notify?+Authorization=Bearer%20<TING_SECRET>`
+- **Apprise:** `json://ting-server:8080/notify?+Authorization=Bearer%20<TOKEN>`
 - **`curl`:**
   ```bash
   curl -X POST http://localhost:8080/notify \
-    -H "Authorization: Bearer <TING_SECRET>" \
+    -H "Authorization: Bearer <TOKEN>" \
     -H "Content-Type: application/json" \
     -d '{"title":"Backup","body":"Completed successfully","source":"cron"}'
   ```
 
 ## Open Questions to Iterate On
-- [ ] Config via env vars (`TING_SECRET`, `FIREBASE_CREDENTIALS_FILE`, `FCM_TOPIC` / `FCM_TOKEN`, `PORT`) + optional YAML for multiple topics/targets.
+- [ ] Config via env vars (`TING_CONFIG`, `FIREBASE_CREDENTIALS_FILE`, `FCM_TOPIC`, `PORT`) + optional YAML for multiple topics/targets.
 - [ ] Support targeting both FCM `topic` and `token` per request (e.g., `?topic=...`).
 - [ ] Direct Apprise `json://` payload field mapping (`title`, `message` vs `body`, `type`).
 - [ ] GitHub Actions workflow to release `linux/amd64` + `linux/arm64` binaries and multi-arch Docker images.

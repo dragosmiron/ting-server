@@ -2,25 +2,87 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 )
 
+type fileConfig struct {
+	Sources []struct {
+		Name string `json:"name"`
+	} `json:"sources"`
+	Tokens []Token `json:"tokens"`
+}
+
 func loadConfig(getenv func(string) string) (Config, string, error) {
-	secret := getenv("TING_SECRET")
-	if secret == "" {
-		return Config{}, "", errors.New("missing required environment variable: TING_SECRET")
+	configPath := getenv("TING_CONFIG")
+	if configPath == "" {
+		return Config{}, "", errors.New("missing required environment variable: TING_CONFIG")
 	}
 	credsFile := getenv("FIREBASE_CREDENTIALS_FILE")
 	if credsFile == "" {
 		return Config{}, "", errors.New("missing required environment variable: FIREBASE_CREDENTIALS_FILE")
 	}
+
+	raw, err := os.ReadFile(configPath)
+	if err != nil {
+		return Config{}, "", fmt.Errorf("read TING_CONFIG %s: %w", configPath, err)
+	}
+	var parsed fileConfig
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return Config{}, "", fmt.Errorf("invalid TING_CONFIG JSON: %w", err)
+	}
+
+	registry := make(map[string]bool, len(parsed.Sources))
+	for _, s := range parsed.Sources {
+		if !validSourceRe.MatchString(s.Name) {
+			return Config{}, "", fmt.Errorf("invalid source name %q", s.Name)
+		}
+		if registry[s.Name] {
+			return Config{}, "", fmt.Errorf("duplicate source name %q", s.Name)
+		}
+		registry[s.Name] = true
+	}
+
+	if len(parsed.Tokens) == 0 {
+		return Config{}, "", errors.New("TING_CONFIG must define at least one token")
+	}
+	seenTokens := make(map[string]bool, len(parsed.Tokens))
+	tokens := make([]Token, 0, len(parsed.Tokens))
+	for _, t := range parsed.Tokens {
+		if !validLabelRe.MatchString(t.Label) {
+			return Config{}, "", fmt.Errorf("invalid token label %q", t.Label)
+		}
+		if t.Token == "" {
+			return Config{}, "", fmt.Errorf("token with label %q is empty", t.Label)
+		}
+		if seenTokens[t.Token] {
+			return Config{}, "", fmt.Errorf("duplicate token for label %q", t.Label)
+		}
+		seenTokens[t.Token] = true
+		if len(t.Sources) == 0 {
+			return Config{}, "", fmt.Errorf("token %q links no source", t.Label)
+		}
+		seenSources := make(map[string]bool, len(t.Sources))
+		for _, name := range t.Sources {
+			if !registry[name] {
+				return Config{}, "", fmt.Errorf("token %q links unknown source %q", t.Label, name)
+			}
+			if seenSources[name] {
+				return Config{}, "", fmt.Errorf("token %q lists duplicate source %q", t.Label, name)
+			}
+			seenSources[name] = true
+		}
+		tokens = append(tokens, Token{Label: t.Label, Token: t.Token, Sources: t.Sources})
+	}
+
 	topic := getenv("FCM_TOPIC")
 	if topic == "" {
 		topic = "alerts"
@@ -30,9 +92,9 @@ func loadConfig(getenv func(string) string) (Config, string, error) {
 		port = "8080"
 	}
 	return Config{
-		Secret: secret,
 		Topic:  topic,
 		Port:   port,
+		Tokens: tokens,
 	}, credsFile, nil
 }
 
@@ -41,6 +103,11 @@ func main() {
 	if err != nil {
 		log.Fatalf("startup error: %v", err)
 	}
+	labels := make([]string, len(cfg.Tokens))
+	for i, t := range cfg.Tokens {
+		labels[i] = t.Label
+	}
+	log.Printf("loaded %d token(s): %s", len(cfg.Tokens), strings.Join(labels, ", "))
 
 	sender, err := NewHTTPFCMSender(credsFile)
 	if err != nil {

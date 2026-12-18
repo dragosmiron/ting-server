@@ -6,6 +6,8 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -24,12 +26,30 @@ func (f *fakeFCMSender) Send(_ context.Context, msg FCMMessage) error {
 	return nil
 }
 
+// testConfig has a multi-source token and a single-source token.
+func testConfig() Config {
+	return Config{
+		Topic: "alerts",
+		Tokens: []Token{
+			{Label: "neo2", Token: "tok-neo2", Sources: []string{"gatus/api", "gatus/db"}},
+			{Label: "backup", Token: "tok-backup", Sources: []string{"cron"}},
+		},
+	}
+}
+
+func post(h http.Handler, target, body string, headers map[string]string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(http.MethodPost, target, strings.NewReader(body))
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	return rec
+}
+
 func TestHealthz_Returns200WithoutAuth(t *testing.T) {
 	sender := &fakeFCMSender{}
-	h := NewHandler(Config{
-		Secret: "super-secret",
-		Topic:  "alerts",
-	}, sender)
+	h := NewHandler(testConfig(), sender)
 
 	req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
 	rec := httptest.NewRecorder()
@@ -40,7 +60,7 @@ func TestHealthz_Returns200WithoutAuth(t *testing.T) {
 	}
 }
 
-func TestNotify_RejectsMissingOrInvalidCredentials(t *testing.T) {
+func TestNotify_RejectsMissingInvalidOrRevokedCredentials(t *testing.T) {
 	cases := []struct {
 		name   string
 		target string
@@ -48,6 +68,7 @@ func TestNotify_RejectsMissingOrInvalidCredentials(t *testing.T) {
 	}{
 		{name: "no credentials", target: "/notify"},
 		{name: "wrong bearer token", target: "/notify", auth: "Bearer wrong"},
+		{name: "previous shared TING_SECRET is revoked", target: "/notify", auth: "Bearer super-secret"},
 		{name: "non-bearer scheme", target: "/notify", auth: "Basic c2VjcmV0"},
 		{name: "wrong query token", target: "/notify?token=wrong"},
 	}
@@ -55,20 +76,23 @@ func TestNotify_RejectsMissingOrInvalidCredentials(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			sender := &fakeFCMSender{}
-			h := NewHandler(Config{Secret: "super-secret"}, sender)
+			h := NewHandler(testConfig(), sender)
 
-			req := httptest.NewRequest(http.MethodPost, tc.target, strings.NewReader(`{"title":"Hi","body":"There"}`))
+			headers := map[string]string{}
 			if tc.auth != "" {
-				req.Header.Set("Authorization", tc.auth)
+				headers["Authorization"] = tc.auth
 			}
-			rec := httptest.NewRecorder()
-			h.ServeHTTP(rec, req)
+			rec := post(h, tc.target, `{"title":"Hi","body":"There"}`, headers)
 
 			if rec.Code != http.StatusUnauthorized {
 				t.Fatalf("expected 401, got %d", rec.Code)
 			}
 			if len(sender.messages) != 0 {
 				t.Fatalf("expected 0 sent messages, got %d", len(sender.messages))
+			}
+			body := rec.Body.String()
+			if strings.Contains(body, "neo2") || strings.Contains(body, "backup") {
+				t.Errorf("401 response must not reveal token labels, got %q", body)
 			}
 		})
 	}
@@ -80,22 +104,21 @@ func TestNotify_AcceptsBearerAndQueryTokenAndSendsDataOnlyHighPriority(t *testin
 		target string
 		auth   string
 	}{
-		{name: "bearer header", target: "/notify", auth: "Bearer super-secret"},
-		{name: "query token", target: "/notify?token=super-secret"},
+		{name: "bearer header", target: "/notify", auth: "Bearer tok-backup"},
+		{name: "query token", target: "/notify?token=tok-backup"},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			sender := &fakeFCMSender{}
-			h := NewHandler(Config{Secret: "super-secret"}, sender)
+			h := NewHandler(testConfig(), sender)
 
-			body := `{"title":"Gatus: API","body":"502 Bad Gateway","source":"gatus","url":"https://gatus.example.com"}`
-			req := httptest.NewRequest(http.MethodPost, tc.target, strings.NewReader(body))
+			body := `{"title":"Gatus: API","body":"502 Bad Gateway","source":"cron","url":"https://gatus.example.com"}`
+			headers := map[string]string{}
 			if tc.auth != "" {
-				req.Header.Set("Authorization", tc.auth)
+				headers["Authorization"] = tc.auth
 			}
-			rec := httptest.NewRecorder()
-			h.ServeHTTP(rec, req)
+			rec := post(h, tc.target, body, headers)
 
 			if rec.Code != http.StatusOK && rec.Code != http.StatusAccepted {
 				t.Fatalf("expected 2xx, got %d (%s)", rec.Code, rec.Body.String())
@@ -120,13 +143,35 @@ func TestNotify_AcceptsBearerAndQueryTokenAndSendsDataOnlyHighPriority(t *testin
 			if msg.Data["priority"] != "normal" {
 				t.Errorf("expected omitted priority to default to 'normal', got %q", msg.Data["priority"])
 			}
-			if msg.Data["source"] != "gatus" {
+			if msg.Data["source"] != "cron" {
 				t.Errorf("unexpected source: %q", msg.Data["source"])
+			}
+			if msg.Data["label"] != "backup" {
+				t.Errorf("expected stamped label 'backup', got %q", msg.Data["label"])
 			}
 			if msg.Data["url"] != "https://gatus.example.com" {
 				t.Errorf("unexpected url: %q", msg.Data["url"])
 			}
 		})
+	}
+}
+
+func TestNotify_AcceptsArbitraryTokenStrings(t *testing.T) {
+	cfg := Config{Topic: "alerts", Tokens: []Token{
+		{Label: "odd.one", Token: "any chars: with spaces & ünïcode!", Sources: []string{"gatus/api"}},
+	}}
+	sender := &fakeFCMSender{}
+	h := NewHandler(cfg, sender)
+
+	rec := post(h, "/notify", `{"title":"Hi","source":"gatus/api"}`, map[string]string{
+		"Authorization": "Bearer any chars: with spaces & ünïcode!",
+	})
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	if got := sender.messages[0].Data["label"]; got != "odd.one" {
+		t.Errorf("expected label 'odd.one', got %q", got)
 	}
 }
 
@@ -139,20 +184,17 @@ func TestNotify_RejectsMalformedJSONAndUnknownPriority(t *testing.T) {
 		{name: "null json", body: "null"},
 		{name: "invalid json", body: "{not json"},
 		{name: "trailing json", body: `{"title":"a"}{"title":"b"}`},
-		{name: "unknown field", body: `{"title":"a","message":"apprise"}`},
-		{name: "unknown priority", body: `{"title":"a","priority":"critical"}`},
-		{name: "uppercase priority", body: `{"title":"a","priority":"HIGH"}`},
+		{name: "unknown field", body: `{"title":"a","source":"gatus/api","message":"apprise"}`},
+		{name: "unknown priority", body: `{"title":"a","source":"gatus/api","priority":"critical"}`},
+		{name: "uppercase priority", body: `{"title":"a","source":"gatus/api","priority":"HIGH"}`},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			sender := &fakeFCMSender{}
-			h := NewHandler(Config{Secret: "super-secret"}, sender)
+			h := NewHandler(testConfig(), sender)
 
-			req := httptest.NewRequest(http.MethodPost, "/notify", strings.NewReader(tc.body))
-			req.Header.Set("Authorization", "Bearer super-secret")
-			rec := httptest.NewRecorder()
-			h.ServeHTTP(rec, req)
+			rec := post(h, "/notify", tc.body, map[string]string{"Authorization": "Bearer tok-neo2"})
 
 			if rec.Code != http.StatusBadRequest {
 				t.Fatalf("expected 400, got %d (%s)", rec.Code, rec.Body.String())
@@ -168,12 +210,13 @@ func TestNotify_CustomTopicAndExplicitPriorities(t *testing.T) {
 	for _, prio := range []string{"low", "normal", "high", "urgent"} {
 		t.Run("priority_"+prio, func(t *testing.T) {
 			sender := &fakeFCMSender{}
-			h := NewHandler(Config{Secret: "super-secret", Topic: "homelab-alerts"}, sender)
+			cfg := testConfig()
+			cfg.Topic = "homelab-alerts"
+			h := NewHandler(cfg, sender)
 
-			req := httptest.NewRequest(http.MethodPost, "/notify", strings.NewReader(`{"title":"T","priority":"`+prio+`"}`))
-			req.Header.Set("Authorization", "Bearer super-secret")
-			rec := httptest.NewRecorder()
-			h.ServeHTTP(rec, req)
+			rec := post(h, "/notify",
+				`{"title":"T","source":"gatus/api","priority":"`+prio+`"}`,
+				map[string]string{"Authorization": "Bearer tok-neo2"})
 
 			if rec.Code != http.StatusOK {
 				t.Fatalf("expected 200, got %d", rec.Code)
@@ -192,6 +235,197 @@ func TestNotify_CustomTopicAndExplicitPriorities(t *testing.T) {
 	}
 }
 
+func TestNotify_SourcePrecedence(t *testing.T) {
+	cases := []struct {
+		name       string
+		target     string
+		body       string
+		headers    map[string]string
+		wantSource string
+	}{
+		{
+			name:       "body source is used when no override",
+			target:     "/notify",
+			body:       `{"title":"Hi","source":"gatus/api"}`,
+			wantSource: "gatus/api",
+		},
+		{
+			name:       "header beats body",
+			target:     "/notify",
+			body:       `{"title":"Hi","source":"gatus/api"}`,
+			headers:    map[string]string{"X-Source": "gatus/db"},
+			wantSource: "gatus/db",
+		},
+		{
+			name:       "query beats header and body",
+			target:     "/notify?source=gatus/api",
+			body:       `{"title":"Hi","source":"gatus/db"}`,
+			headers:    map[string]string{"X-Source": "gatus/db"},
+			wantSource: "gatus/api",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			sender := &fakeFCMSender{}
+			h := NewHandler(testConfig(), sender)
+			headers := map[string]string{"Authorization": "Bearer tok-neo2"}
+			for k, v := range tc.headers {
+				headers[k] = v
+			}
+
+			rec := post(h, tc.target, tc.body, headers)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("expected 200, got %d (%s)", rec.Code, rec.Body.String())
+			}
+			if got := sender.messages[0].Data["source"]; got != tc.wantSource {
+				t.Errorf("expected source %q, got %q", tc.wantSource, got)
+			}
+		})
+	}
+}
+
+func TestNotify_PercentDecodesSourceAndRejectsBadEncoding(t *testing.T) {
+	t.Run("decodes body, header and query percent encoding once", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			target  string
+			body    string
+			headers map[string]string
+		}{
+			{name: "body", target: "/notify", body: `{"title":"Hi","source":"gatus%2Fapi"}`},
+			{name: "header", target: "/notify", body: `{"title":"Hi"}`, headers: map[string]string{"X-Source": "gatus%2Fapi"}},
+			{name: "query", target: "/notify?source=gatus%2Fapi", body: `{"title":"Hi"}`},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				sender := &fakeFCMSender{}
+				h := NewHandler(testConfig(), sender)
+				headers := map[string]string{"Authorization": "Bearer tok-neo2"}
+				for k, v := range tc.headers {
+					headers[k] = v
+				}
+
+				rec := post(h, tc.target, tc.body, headers)
+				if rec.Code != http.StatusOK {
+					t.Fatalf("expected 200, got %d (%s)", rec.Code, rec.Body.String())
+				}
+				if got := sender.messages[0].Data["source"]; got != "gatus/api" {
+					t.Errorf("expected decoded source 'gatus/api', got %q", got)
+				}
+			})
+		}
+	})
+
+	t.Run("bad percent encoding returns 400", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			body    string
+			headers map[string]string
+		}{
+			{name: "body", body: `{"title":"Hi","source":"gatus%2Gapi"}`},
+			{name: "header", body: `{"title":"Hi"}`, headers: map[string]string{"X-Source": "gatus%2Gapi"}},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				sender := &fakeFCMSender{}
+				h := NewHandler(testConfig(), sender)
+				headers := map[string]string{"Authorization": "Bearer tok-neo2"}
+				for k, v := range tc.headers {
+					headers[k] = v
+				}
+
+				rec := post(h, "/notify", tc.body, headers)
+				if rec.Code != http.StatusBadRequest {
+					t.Fatalf("expected 400, got %d (%s)", rec.Code, rec.Body.String())
+				}
+				if len(sender.messages) != 0 {
+					t.Fatalf("expected 0 sent messages, got %d", len(sender.messages))
+				}
+			})
+		}
+	})
+
+	t.Run("bad percent encoding in query returns 400 even when fallback exists", func(t *testing.T) {
+		sender := &fakeFCMSender{}
+		h := NewHandler(testConfig(), sender)
+
+		rec := post(h, "/notify?source=%ZZ", `{"title":"Hi"}`, map[string]string{"Authorization": "Bearer tok-backup"})
+
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400, got %d (%s)", rec.Code, rec.Body.String())
+		}
+		if len(sender.messages) != 0 {
+			t.Fatalf("expected 0 sent messages, got %d", len(sender.messages))
+		}
+	})
+
+	t.Run("double-encoded value is not decoded twice", func(t *testing.T) {
+		sender := &fakeFCMSender{}
+		h := NewHandler(testConfig(), sender)
+
+		rec := post(h, "/notify", `{"title":"Hi","source":"gatus%252Fapi"}`,
+			map[string]string{"Authorization": "Bearer tok-neo2"})
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 for gatus%%2Fapi after single decode, got %d (%s)", rec.Code, rec.Body.String())
+		}
+	})
+}
+
+func TestNotify_SourceAuthorizationErrors(t *testing.T) {
+	cases := []struct {
+		name       string
+		target     string
+		body       string
+		headers    map[string]string
+		wantStatus int
+	}{
+		{name: "missing source with multi-source token", target: "/notify", body: `{"title":"Hi"}`, wantStatus: http.StatusBadRequest},
+		{name: "malformed source name", target: "/notify", body: `{"title":"Hi","source":"gatus api"}`, wantStatus: http.StatusBadRequest},
+		{name: "over-long source name", target: "/notify", body: `{"title":"Hi","source":"` + strings.Repeat("a", 65) + `"}`, wantStatus: http.StatusBadRequest},
+		{name: "unregistered source", target: "/notify", body: `{"title":"Hi","source":"nope"}`, wantStatus: http.StatusForbidden},
+		{name: "registered but unlinked source", target: "/notify", body: `{"title":"Hi","source":"cron"}`, wantStatus: http.StatusForbidden},
+		{name: "source names are case-sensitive", target: "/notify", body: `{"title":"Hi","source":"GATUS/API"}`, wantStatus: http.StatusForbidden},
+		{name: "malformed header source", target: "/notify", body: `{"title":"Hi"}`, headers: map[string]string{"X-Source": "bad source"}, wantStatus: http.StatusBadRequest},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			sender := &fakeFCMSender{}
+			h := NewHandler(testConfig(), sender)
+			headers := map[string]string{"Authorization": "Bearer tok-neo2"}
+			for k, v := range tc.headers {
+				headers[k] = v
+			}
+
+			rec := post(h, tc.target, tc.body, headers)
+			if rec.Code != tc.wantStatus {
+				t.Fatalf("expected %d, got %d (%s)", tc.wantStatus, rec.Code, rec.Body.String())
+			}
+			if len(sender.messages) != 0 {
+				t.Fatalf("expected 0 sent messages, got %d", len(sender.messages))
+			}
+		})
+	}
+}
+
+func TestNotify_SingleSourceTokenFallsBackWhenSourceOmitted(t *testing.T) {
+	sender := &fakeFCMSender{}
+	h := NewHandler(testConfig(), sender)
+
+	rec := post(h, "/notify", `{"title":"Hi"}`, map[string]string{"Authorization": "Bearer tok-backup"})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	msg := sender.messages[0]
+	if msg.Data["source"] != "cron" {
+		t.Errorf("expected fallback source 'cron', got %q", msg.Data["source"])
+	}
+	if msg.Data["label"] != "backup" {
+		t.Errorf("expected label 'backup', got %q", msg.Data["label"])
+	}
+}
+
 func TestNotify_TruncatesOversizedBodyUTF8SafelyWithin4096Bytes(t *testing.T) {
 	cases := []struct {
 		name string
@@ -205,18 +439,15 @@ func TestNotify_TruncatesOversizedBodyUTF8SafelyWithin4096Bytes(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			sender := &fakeFCMSender{}
-			h := NewHandler(Config{Secret: "super-secret"}, sender)
+			h := NewHandler(testConfig(), sender)
 
 			payload, _ := json.Marshal(map[string]string{
 				"title":  "Disk Full",
 				"body":   tc.body,
-				"source": "gatus",
+				"source": "gatus/api",
 				"url":    "https://gatus.example.com/endpoints/nas",
 			})
-			req := httptest.NewRequest(http.MethodPost, "/notify", strings.NewReader(string(payload)))
-			req.Header.Set("Authorization", "Bearer super-secret")
-			rec := httptest.NewRecorder()
-			h.ServeHTTP(rec, req)
+			rec := post(h, "/notify", string(payload), map[string]string{"Authorization": "Bearer tok-neo2"})
 
 			if rec.Code != http.StatusOK {
 				t.Fatalf("expected 200, got %d (%s)", rec.Code, rec.Body.String())
@@ -240,57 +471,70 @@ func TestNotify_TruncatesOversizedBodyUTF8SafelyWithin4096Bytes(t *testing.T) {
 			if len(raw) < 3900 {
 				t.Errorf("serialized data payload %d bytes was over-truncated", len(raw))
 			}
+			if msg.Data["label"] != "neo2" {
+				t.Errorf("expected stamped label preserved after truncation, got %q", msg.Data["label"])
+			}
 		})
 	}
 }
 
-func TestLoadConfig_RequiresSecretAndCredentialsAndAppliesDefaults(t *testing.T) {
-	_, _, err := loadConfig(func(k string) string {
-		if k == "FIREBASE_CREDENTIALS_FILE" {
-			return "/tmp/sa.json"
-		}
-		return ""
-	})
-	if err == nil || !strings.Contains(err.Error(), "TING_SECRET") {
-		t.Fatalf("expected TING_SECRET error, got %v", err)
-	}
+func TestNotify_LabelCountsToward4096ByteBudget(t *testing.T) {
+	cfg := Config{Topic: "alerts", Tokens: []Token{
+		{Label: strings.Repeat("L", 64), Token: "tok", Sources: []string{"gatus/api"}},
+	}}
+	sender := &fakeFCMSender{}
+	h := NewHandler(cfg, sender)
 
-	_, _, err = loadConfig(func(k string) string {
-		if k == "TING_SECRET" {
-			return "sec"
-		}
-		return ""
+	payload, _ := json.Marshal(map[string]string{
+		"title":  "Big",
+		"body":   strings.Repeat("b", 4000),
+		"source": "gatus/api",
 	})
-	if err == nil || !strings.Contains(err.Error(), "FIREBASE_CREDENTIALS_FILE") {
-		t.Fatalf("expected FIREBASE_CREDENTIALS_FILE error, got %v", err)
+	rec := post(h, "/notify", string(payload), map[string]string{"Authorization": "Bearer tok"})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d (%s)", rec.Code, rec.Body.String())
 	}
-
-	cfg, creds, err := loadConfig(func(k string) string {
-		switch k {
-		case "TING_SECRET":
-			return "sec"
-		case "FIREBASE_CREDENTIALS_FILE":
-			return "/tmp/sa.json"
-		default:
-			return ""
-		}
-	})
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
+	msg := sender.messages[0]
+	if msg.Data["label"] != strings.Repeat("L", 64) {
+		t.Errorf("expected 64-char label preserved")
 	}
-	if cfg.Topic != "alerts" || cfg.Port != "8080" || creds != "/tmp/sa.json" {
-		t.Fatalf("unexpected config: %+v creds=%q", cfg, creds)
+	raw, _ := json.Marshal(msg.Data)
+	if len(raw) > 4096 {
+		t.Errorf("serialized data payload %d bytes exceeds 4096", len(raw))
+	}
+	if !strings.HasSuffix(msg.Data["body"], "…") {
+		t.Errorf("expected body truncated to make room for the label")
 	}
 }
 
-func TestNotify_RejectsEmptyServerSecretAndNonBodyOverflowAndUpstreamFailure(t *testing.T) {
-	t.Run("empty server secret fails closed", func(t *testing.T) {
-		sender := &fakeFCMSender{}
-		h := NewHandler(Config{Secret: ""}, sender)
+func TestNotify_RotationOverlapWithDuplicateLabels(t *testing.T) {
+	cfg := Config{Topic: "alerts", Tokens: []Token{
+		{Label: "neo2", Token: "old-secret", Sources: []string{"gatus/api"}},
+		{Label: "neo2", Token: "new-secret", Sources: []string{"gatus/api"}},
+	}}
+	for _, secret := range []string{"old-secret", "new-secret"} {
+		t.Run(secret, func(t *testing.T) {
+			sender := &fakeFCMSender{}
+			h := NewHandler(cfg, sender)
 
-		req := httptest.NewRequest(http.MethodPost, "/notify", strings.NewReader(`{"title":"Hi"}`))
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, req)
+			rec := post(h, "/notify", `{"title":"Hi","source":"gatus/api"}`,
+				map[string]string{"Authorization": "Bearer " + secret})
+			if rec.Code != http.StatusOK {
+				t.Fatalf("expected 200, got %d (%s)", rec.Code, rec.Body.String())
+			}
+			if got := sender.messages[0].Data["label"]; got != "neo2" {
+				t.Errorf("expected label 'neo2', got %q", got)
+			}
+		})
+	}
+}
+
+func TestNotify_RejectsEmptyTokenListNonBodyOverflowAndUpstreamFailure(t *testing.T) {
+	t.Run("empty token list fails closed", func(t *testing.T) {
+		sender := &fakeFCMSender{}
+		h := NewHandler(Config{}, sender)
+
+		rec := post(h, "/notify", `{"title":"Hi","source":"gatus/api"}`, nil)
 
 		if rec.Code != http.StatusUnauthorized {
 			t.Fatalf("expected 401, got %d", rec.Code)
@@ -299,16 +543,14 @@ func TestNotify_RejectsEmptyServerSecretAndNonBodyOverflowAndUpstreamFailure(t *
 
 	t.Run("non-body fields exceeding 4096 bytes return 400", func(t *testing.T) {
 		sender := &fakeFCMSender{}
-		h := NewHandler(Config{Secret: "super-secret"}, sender)
+		h := NewHandler(testConfig(), sender)
 
 		payload, _ := json.Marshal(map[string]string{
-			"title": strings.Repeat("T", 4100),
-			"body":  "short",
+			"title":  strings.Repeat("T", 4100),
+			"body":   "short",
+			"source": "gatus/api",
 		})
-		req := httptest.NewRequest(http.MethodPost, "/notify", strings.NewReader(string(payload)))
-		req.Header.Set("Authorization", "Bearer super-secret")
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, req)
+		rec := post(h, "/notify", string(payload), map[string]string{"Authorization": "Bearer tok-neo2"})
 
 		if rec.Code != http.StatusBadRequest {
 			t.Fatalf("expected 400, got %d", rec.Code)
@@ -320,12 +562,10 @@ func TestNotify_RejectsEmptyServerSecretAndNonBodyOverflowAndUpstreamFailure(t *
 
 	t.Run("upstream fcm failure returns 502", func(t *testing.T) {
 		sender := &fakeFCMSender{err: errors.New("fcm down")}
-		h := NewHandler(Config{Secret: "super-secret"}, sender)
+		h := NewHandler(testConfig(), sender)
 
-		req := httptest.NewRequest(http.MethodPost, "/notify", strings.NewReader(`{"title":"Hi"}`))
-		req.Header.Set("Authorization", "Bearer super-secret")
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, req)
+		rec := post(h, "/notify", `{"title":"Hi","source":"gatus/api"}`,
+			map[string]string{"Authorization": "Bearer tok-neo2"})
 
 		if rec.Code != http.StatusBadGateway {
 			t.Fatalf("expected 502, got %d", rec.Code)
@@ -336,13 +576,10 @@ func TestNotify_RejectsEmptyServerSecretAndNonBodyOverflowAndUpstreamFailure(t *
 func TestNotify_ImageURLSerializationAnd4KBBudget(t *testing.T) {
 	t.Run("serializes optional image URL to FCM data map", func(t *testing.T) {
 		sender := &fakeFCMSender{}
-		h := NewHandler(Config{Secret: "super-secret"}, sender)
+		h := NewHandler(testConfig(), sender)
 
-		body := `{"title":"Snapshot","body":"Motion detected","image":"https://cam.example.com/snap.jpg"}`
-		req := httptest.NewRequest(http.MethodPost, "/notify", strings.NewReader(body))
-		req.Header.Set("Authorization", "Bearer super-secret")
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, req)
+		body := `{"title":"Snapshot","body":"Motion detected","source":"gatus/api","image":"https://cam.example.com/snap.jpg"}`
+		rec := post(h, "/notify", body, map[string]string{"Authorization": "Bearer tok-neo2"})
 
 		if rec.Code != http.StatusOK {
 			t.Fatalf("expected 200, got %d (%s)", rec.Code, rec.Body.String())
@@ -357,12 +594,10 @@ func TestNotify_ImageURLSerializationAnd4KBBudget(t *testing.T) {
 
 	t.Run("omits image key when not provided", func(t *testing.T) {
 		sender := &fakeFCMSender{}
-		h := NewHandler(Config{Secret: "super-secret"}, sender)
+		h := NewHandler(testConfig(), sender)
 
-		req := httptest.NewRequest(http.MethodPost, "/notify", strings.NewReader(`{"title":"Ping"}`))
-		req.Header.Set("Authorization", "Bearer super-secret")
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, req)
+		rec := post(h, "/notify", `{"title":"Ping","source":"gatus/api"}`,
+			map[string]string{"Authorization": "Bearer tok-neo2"})
 
 		if rec.Code != http.StatusOK {
 			t.Fatalf("expected 200, got %d", rec.Code)
@@ -374,16 +609,14 @@ func TestNotify_ImageURLSerializationAnd4KBBudget(t *testing.T) {
 
 	t.Run("rejects oversized image exceeding 4096 bytes", func(t *testing.T) {
 		sender := &fakeFCMSender{}
-		h := NewHandler(Config{Secret: "super-secret"}, sender)
+		h := NewHandler(testConfig(), sender)
 
 		payload, _ := json.Marshal(map[string]string{
-			"title": "Snapshot",
-			"image": "https://cam.example.com/" + strings.Repeat("a", 4100),
+			"title":  "Snapshot",
+			"source": "gatus/api",
+			"image":  "https://cam.example.com/" + strings.Repeat("a", 4100),
 		})
-		req := httptest.NewRequest(http.MethodPost, "/notify", strings.NewReader(string(payload)))
-		req.Header.Set("Authorization", "Bearer super-secret")
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, req)
+		rec := post(h, "/notify", string(payload), map[string]string{"Authorization": "Bearer tok-neo2"})
 
 		if rec.Code != http.StatusBadRequest {
 			t.Fatalf("expected 400, got %d (%s)", rec.Code, rec.Body.String())
@@ -395,18 +628,16 @@ func TestNotify_ImageURLSerializationAnd4KBBudget(t *testing.T) {
 
 	t.Run("truncates body to fit image within 4096 bytes", func(t *testing.T) {
 		sender := &fakeFCMSender{}
-		h := NewHandler(Config{Secret: "super-secret"}, sender)
+		h := NewHandler(testConfig(), sender)
 
 		imgURL := "https://cam.example.com/" + strings.Repeat("x", 500)
 		payload, _ := json.Marshal(map[string]string{
-			"title": "Snapshot",
-			"body":  strings.Repeat("b", 4000),
-			"image": imgURL,
+			"title":  "Snapshot",
+			"body":   strings.Repeat("b", 4000),
+			"source": "gatus/api",
+			"image":  imgURL,
 		})
-		req := httptest.NewRequest(http.MethodPost, "/notify", strings.NewReader(string(payload)))
-		req.Header.Set("Authorization", "Bearer super-secret")
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, req)
+		rec := post(h, "/notify", string(payload), map[string]string{"Authorization": "Bearer tok-neo2"})
 
 		if rec.Code != http.StatusOK {
 			t.Fatalf("expected 200, got %d (%s)", rec.Code, rec.Body.String())
@@ -425,13 +656,10 @@ func TestNotify_ImageURLSerializationAnd4KBBudget(t *testing.T) {
 func TestNotify_DedupeKeyAndClearSerializationAnd4KBBudget(t *testing.T) {
 	t.Run("serializes optional dedupe_key and clear=true to FCM data map", func(t *testing.T) {
 		sender := &fakeFCMSender{}
-		h := NewHandler(Config{Secret: "super-secret"}, sender)
+		h := NewHandler(testConfig(), sender)
 
-		body := `{"title":"Disk Full","body":"Resolved","dedupe_key":"disk-neo2","clear":true}`
-		req := httptest.NewRequest(http.MethodPost, "/notify", strings.NewReader(body))
-		req.Header.Set("Authorization", "Bearer super-secret")
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, req)
+		body := `{"title":"Disk Full","body":"Resolved","source":"gatus/api","dedupe_key":"disk-neo2","clear":true}`
+		rec := post(h, "/notify", body, map[string]string{"Authorization": "Bearer tok-neo2"})
 
 		if rec.Code != http.StatusOK {
 			t.Fatalf("expected 200, got %d (%s)", rec.Code, rec.Body.String())
@@ -450,12 +678,10 @@ func TestNotify_DedupeKeyAndClearSerializationAnd4KBBudget(t *testing.T) {
 
 	t.Run("omits dedupe_key and clear when empty or false", func(t *testing.T) {
 		sender := &fakeFCMSender{}
-		h := NewHandler(Config{Secret: "super-secret"}, sender)
+		h := NewHandler(testConfig(), sender)
 
-		req := httptest.NewRequest(http.MethodPost, "/notify", strings.NewReader(`{"title":"Ping","clear":false}`))
-		req.Header.Set("Authorization", "Bearer super-secret")
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, req)
+		rec := post(h, "/notify", `{"title":"Ping","source":"gatus/api","clear":false}`,
+			map[string]string{"Authorization": "Bearer tok-neo2"})
 
 		if rec.Code != http.StatusOK {
 			t.Fatalf("expected 200, got %d (%s)", rec.Code, rec.Body.String())
@@ -471,16 +697,14 @@ func TestNotify_DedupeKeyAndClearSerializationAnd4KBBudget(t *testing.T) {
 
 	t.Run("rejects oversized dedupe_key exceeding 4096 bytes", func(t *testing.T) {
 		sender := &fakeFCMSender{}
-		h := NewHandler(Config{Secret: "super-secret"}, sender)
+		h := NewHandler(testConfig(), sender)
 
 		payload, _ := json.Marshal(map[string]any{
 			"title":      "Alert",
+			"source":     "gatus/api",
 			"dedupe_key": strings.Repeat("k", 4100),
 		})
-		req := httptest.NewRequest(http.MethodPost, "/notify", strings.NewReader(string(payload)))
-		req.Header.Set("Authorization", "Bearer super-secret")
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, req)
+		rec := post(h, "/notify", string(payload), map[string]string{"Authorization": "Bearer tok-neo2"})
 
 		if rec.Code != http.StatusBadRequest {
 			t.Fatalf("expected 400, got %d (%s)", rec.Code, rec.Body.String())
@@ -492,19 +716,17 @@ func TestNotify_DedupeKeyAndClearSerializationAnd4KBBudget(t *testing.T) {
 
 	t.Run("truncates body to fit dedupe_key and clear within 4096 bytes", func(t *testing.T) {
 		sender := &fakeFCMSender{}
-		h := NewHandler(Config{Secret: "super-secret"}, sender)
+		h := NewHandler(testConfig(), sender)
 
 		dedupeKey := "incident-" + strings.Repeat("x", 500)
 		payload, _ := json.Marshal(map[string]any{
 			"title":      "Incident",
 			"body":       strings.Repeat("b", 4000),
+			"source":     "gatus/api",
 			"dedupe_key": dedupeKey,
 			"clear":      true,
 		})
-		req := httptest.NewRequest(http.MethodPost, "/notify", strings.NewReader(string(payload)))
-		req.Header.Set("Authorization", "Bearer super-secret")
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, req)
+		rec := post(h, "/notify", string(payload), map[string]string{"Authorization": "Bearer tok-neo2"})
 
 		if rec.Code != http.StatusOK {
 			t.Fatalf("expected 200, got %d (%s)", rec.Code, rec.Body.String())
@@ -531,21 +753,20 @@ func TestGotifyMessage_Auth(t *testing.T) {
 			header string
 			value  string
 		}{
-			{name: "bearer", target: "/gotify/message", header: "Authorization", value: "Bearer super-secret"},
-			{name: "x-gotify-key", target: "/gotify/message", header: "X-Gotify-Key", value: "super-secret"},
-			{name: "query token", target: "/gotify/message?token=super-secret"},
+			{name: "bearer", target: "/gotify/message", header: "Authorization", value: "Bearer tok-backup"},
+			{name: "x-gotify-key", target: "/gotify/message", header: "X-Gotify-Key", value: "tok-backup"},
+			{name: "query token", target: "/gotify/message?token=tok-backup"},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
 				sender := &fakeFCMSender{}
-				h := NewHandler(Config{Secret: "super-secret"}, sender)
+				h := NewHandler(testConfig(), sender)
 
-				req := httptest.NewRequest(http.MethodPost, tc.target, strings.NewReader(`{"title":"Proxmox","message":"Backup ok"}`))
+				headers := map[string]string{}
 				if tc.header != "" {
-					req.Header.Set(tc.header, tc.value)
+					headers[tc.header] = tc.value
 				}
-				rec := httptest.NewRecorder()
-				h.ServeHTTP(rec, req)
+				rec := post(h, tc.target, `{"title":"Proxmox","message":"Backup ok"}`, headers)
 
 				if rec.Code != http.StatusOK {
 					t.Fatalf("expected 200, got %d (%s)", rec.Code, rec.Body.String())
@@ -566,20 +787,20 @@ func TestGotifyMessage_Auth(t *testing.T) {
 		}{
 			{name: "no credentials", target: "/gotify/message"},
 			{name: "wrong bearer", target: "/gotify/message", header: "Authorization", value: "Bearer wrong"},
+			{name: "previous shared TING_SECRET is revoked", target: "/gotify/message", header: "X-Gotify-Key", value: "super-secret"},
 			{name: "wrong x-gotify-key", target: "/gotify/message", header: "X-Gotify-Key", value: "wrong"},
 			{name: "wrong query token", target: "/gotify/message?token=wrong"},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
 				sender := &fakeFCMSender{}
-				h := NewHandler(Config{Secret: "super-secret"}, sender)
+				h := NewHandler(testConfig(), sender)
 
-				req := httptest.NewRequest(http.MethodPost, tc.target, strings.NewReader(`{"title":"Hi"}`))
+				headers := map[string]string{}
 				if tc.header != "" {
-					req.Header.Set(tc.header, tc.value)
+					headers[tc.header] = tc.value
 				}
-				rec := httptest.NewRecorder()
-				h.ServeHTTP(rec, req)
+				rec := post(h, tc.target, `{"title":"Hi"}`, headers)
 
 				if rec.Code != http.StatusUnauthorized {
 					t.Fatalf("expected 401, got %d", rec.Code)
@@ -595,7 +816,9 @@ func TestGotifyMessage_Auth(t *testing.T) {
 func TestGotifyMessage_PayloadMappingAndResponse(t *testing.T) {
 	t.Run("decodes Gotify payload, ignores unknown fields, extracts extras, and returns Gotify JSON", func(t *testing.T) {
 		sender := &fakeFCMSender{}
-		h := NewHandler(Config{Secret: "super-secret", Topic: "homelab"}, sender)
+		cfg := testConfig()
+		cfg.Topic = "homelab"
+		h := NewHandler(cfg, sender)
 
 		body := `{
 			"title": "Proxmox Backup",
@@ -611,10 +834,7 @@ func TestGotifyMessage_PayloadMappingAndResponse(t *testing.T) {
 				}
 			}
 		}`
-		req := httptest.NewRequest(http.MethodPost, "/gotify/message", strings.NewReader(body))
-		req.Header.Set("X-Gotify-Key", "super-secret")
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, req)
+		rec := post(h, "/gotify/message", body, map[string]string{"X-Gotify-Key": "tok-backup"})
 
 		if rec.Code != http.StatusOK {
 			t.Fatalf("expected 200, got %d (%s)", rec.Code, rec.Body.String())
@@ -636,8 +856,11 @@ func TestGotifyMessage_PayloadMappingAndResponse(t *testing.T) {
 		if msg.Data["priority"] != "high" {
 			t.Errorf("expected priority 'high', got %q", msg.Data["priority"])
 		}
-		if msg.Data["source"] != "gotify" {
-			t.Errorf("expected source 'gotify', got %q", msg.Data["source"])
+		if msg.Data["source"] != "cron" {
+			t.Errorf("expected single-source fallback 'cron', got %q", msg.Data["source"])
+		}
+		if msg.Data["label"] != "backup" {
+			t.Errorf("expected stamped label 'backup', got %q", msg.Data["label"])
 		}
 		if msg.Data["url"] != "https://pve.example.com/101" {
 			t.Errorf("unexpected url: %q", msg.Data["url"])
@@ -683,12 +906,10 @@ func TestGotifyMessage_PayloadMappingAndResponse(t *testing.T) {
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
 				sender := &fakeFCMSender{}
-				h := NewHandler(Config{Secret: "super-secret"}, sender)
+				h := NewHandler(testConfig(), sender)
 
-				req := httptest.NewRequest(http.MethodPost, "/gotify/message", strings.NewReader(tc.body))
-				req.Header.Set("Authorization", "Bearer super-secret")
-				rec := httptest.NewRecorder()
-				h.ServeHTTP(rec, req)
+				rec := post(h, "/gotify/message", tc.body,
+					map[string]string{"Authorization": "Bearer tok-backup"})
 
 				if rec.Code != http.StatusOK {
 					t.Fatalf("expected 200, got %d (%s)", rec.Code, rec.Body.String())
@@ -700,36 +921,12 @@ func TestGotifyMessage_PayloadMappingAndResponse(t *testing.T) {
 		}
 	})
 
-	t.Run("allows empty message and supports ?source= override", func(t *testing.T) {
-		sender := &fakeFCMSender{}
-		h := NewHandler(Config{Secret: "super-secret"}, sender)
-
-		req := httptest.NewRequest(http.MethodPost, "/gotify/message?source=proxmox", strings.NewReader(`{"title":"Ping"}`))
-		req.Header.Set("Authorization", "Bearer super-secret")
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, req)
-
-		if rec.Code != http.StatusOK {
-			t.Fatalf("expected 200, got %d (%s)", rec.Code, rec.Body.String())
-		}
-		msg := sender.messages[0]
-		if msg.Data["source"] != "proxmox" {
-			t.Errorf("expected source 'proxmox', got %q", msg.Data["source"])
-		}
-		if msg.Data["body"] != "" {
-			t.Errorf("expected empty body, got %q", msg.Data["body"])
-		}
-	})
-
 	t.Run("rejects malformed JSON with 400", func(t *testing.T) {
 		for _, body := range []string{"", "null", "{bad", `{"title":"a"}{"title":"b"}`} {
 			sender := &fakeFCMSender{}
-			h := NewHandler(Config{Secret: "super-secret"}, sender)
+			h := NewHandler(testConfig(), sender)
 
-			req := httptest.NewRequest(http.MethodPost, "/gotify/message", strings.NewReader(body))
-			req.Header.Set("Authorization", "Bearer super-secret")
-			rec := httptest.NewRecorder()
-			h.ServeHTTP(rec, req)
+			rec := post(h, "/gotify/message", body, map[string]string{"Authorization": "Bearer tok-backup"})
 
 			if rec.Code != http.StatusBadRequest {
 				t.Fatalf("expected 400 for %q, got %d", body, rec.Code)
@@ -737,6 +934,119 @@ func TestGotifyMessage_PayloadMappingAndResponse(t *testing.T) {
 			if len(sender.messages) != 0 {
 				t.Fatalf("expected 0 sent messages, got %d", len(sender.messages))
 			}
+		}
+	})
+}
+
+func TestGotifyMessage_SourceResolution(t *testing.T) {
+	t.Run("single-source token uses its only source when none named", func(t *testing.T) {
+		sender := &fakeFCMSender{}
+		h := NewHandler(testConfig(), sender)
+
+		rec := post(h, "/gotify/message", `{"title":"Ping"}`,
+			map[string]string{"X-Gotify-Key": "tok-backup"})
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d (%s)", rec.Code, rec.Body.String())
+		}
+		if got := sender.messages[0].Data["source"]; got != "cron" {
+			t.Errorf("expected 'cron', got %q", got)
+		}
+	})
+
+	t.Run("multi-source token must name a source", func(t *testing.T) {
+		sender := &fakeFCMSender{}
+		h := NewHandler(testConfig(), sender)
+
+		rec := post(h, "/gotify/message", `{"title":"Ping"}`,
+			map[string]string{"X-Gotify-Key": "tok-neo2"})
+
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400, got %d (%s)", rec.Code, rec.Body.String())
+		}
+		if len(sender.messages) != 0 {
+			t.Fatalf("expected 0 sent messages, got %d", len(sender.messages))
+		}
+	})
+
+	t.Run("query and header sources override the fallback and follow precedence", func(t *testing.T) {
+		cases := []struct {
+			name   string
+			target string
+			header string
+			want   string
+		}{
+			{name: "query only", target: "/gotify/message?source=gatus/api", want: "gatus/api"},
+			{name: "header only", target: "/gotify/message", header: "gatus%2Fdb", want: "gatus/db"},
+			{name: "query beats header", target: "/gotify/message?source=gatus/api", header: "gatus/db", want: "gatus/api"},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				sender := &fakeFCMSender{}
+				h := NewHandler(testConfig(), sender)
+
+				headers := map[string]string{"X-Gotify-Key": "tok-neo2"}
+				if tc.header != "" {
+					headers["X-Source"] = tc.header
+				}
+				rec := post(h, tc.target, `{"title":"Ping"}`, headers)
+
+				if rec.Code != http.StatusOK {
+					t.Fatalf("expected 200, got %d (%s)", rec.Code, rec.Body.String())
+				}
+				if got := sender.messages[0].Data["source"]; got != tc.want {
+					t.Errorf("expected source %q, got %q", tc.want, got)
+				}
+			})
+		}
+	})
+
+	t.Run("explicit source on a single-source token must still be linked", func(t *testing.T) {
+		cases := []struct {
+			name       string
+			target     string
+			header     string
+			wantStatus int
+		}{
+			{name: "unlinked source", target: "/gotify/message?source=gatus/api", wantStatus: http.StatusForbidden},
+			{name: "unregistered source", target: "/gotify/message?source=nope", wantStatus: http.StatusForbidden},
+			{name: "malformed source", target: "/gotify/message?source=bad%20source", wantStatus: http.StatusBadRequest},
+			{name: "bad header encoding", target: "/gotify/message", header: "gatus%2Gapi", wantStatus: http.StatusBadRequest},
+			{name: "bad query encoding", target: "/gotify/message?source=%ZZ", wantStatus: http.StatusBadRequest},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				sender := &fakeFCMSender{}
+				h := NewHandler(testConfig(), sender)
+
+				headers := map[string]string{"X-Gotify-Key": "tok-backup"}
+				if tc.header != "" {
+					headers["X-Source"] = tc.header
+				}
+				rec := post(h, tc.target, `{"title":"Ping"}`, headers)
+
+				if rec.Code != tc.wantStatus {
+					t.Fatalf("expected %d, got %d (%s)", tc.wantStatus, rec.Code, rec.Body.String())
+				}
+				if len(sender.messages) != 0 {
+					t.Fatalf("expected 0 sent messages, got %d", len(sender.messages))
+				}
+			})
+		}
+	})
+
+	t.Run("allows empty message", func(t *testing.T) {
+		sender := &fakeFCMSender{}
+		h := NewHandler(testConfig(), sender)
+
+		rec := post(h, "/gotify/message", `{"title":"Ping"}`,
+			map[string]string{"X-Gotify-Key": "tok-backup"})
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d (%s)", rec.Code, rec.Body.String())
+		}
+		if msg := sender.messages[0]; msg.Data["body"] != "" {
+			t.Errorf("expected empty body, got %q", msg.Data["body"])
 		}
 	})
 }
@@ -751,30 +1061,29 @@ func TestNotify_TopicOverrideFallbackAndValidation(t *testing.T) {
 		{
 			name:      "falls back to configured topic when omitted",
 			target:    "/notify",
-			body:      `{"title":"Hi"}`,
+			body:      `{"title":"Hi","source":"gatus/api"}`,
 			wantTopic: "homelab",
 		},
 		{
 			name:      "JSON topic overrides default topic",
 			target:    "/notify",
-			body:      `{"title":"Hi","topic":"proxmox-01_prod.eu~%20"}`,
+			body:      `{"title":"Hi","source":"gatus/api","topic":"proxmox-01_prod.eu~%20"}`,
 			wantTopic: "proxmox-01_prod.eu~%20",
 		},
 		{
 			name:      "query topic overrides default topic",
 			target:    "/notify?topic=backups",
-			body:      `{"title":"Hi"}`,
+			body:      `{"title":"Hi","source":"gatus/api"}`,
 			wantTopic: "backups",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			sender := &fakeFCMSender{}
-			h := NewHandler(Config{Secret: "super-secret", Topic: "homelab"}, sender)
+			cfg := testConfig()
+			cfg.Topic = "homelab"
+			h := NewHandler(cfg, sender)
 
-			req := httptest.NewRequest(http.MethodPost, tc.target, strings.NewReader(tc.body))
-			req.Header.Set("Authorization", "Bearer super-secret")
-			rec := httptest.NewRecorder()
-			h.ServeHTTP(rec, req)
+			rec := post(h, tc.target, tc.body, map[string]string{"Authorization": "Bearer tok-neo2"})
 
 			if rec.Code != http.StatusOK {
 				t.Fatalf("expected 200, got %d (%s)", rec.Code, rec.Body.String())
@@ -790,18 +1099,15 @@ func TestNotify_TopicOverrideFallbackAndValidation(t *testing.T) {
 		target string
 		body   string
 	}{
-		{name: "slash in JSON topic", target: "/notify", body: `{"title":"Hi","topic":"bad/topic"}`},
-		{name: "space in query topic", target: "/notify?topic=bad%20topic", body: `{"title":"Hi"}`},
-		{name: "over 900 chars", target: "/notify", body: `{"title":"Hi","topic":"` + strings.Repeat("a", 901) + `"}`},
+		{name: "slash in JSON topic", target: "/notify", body: `{"title":"Hi","source":"gatus/api","topic":"bad/topic"}`},
+		{name: "space in query topic", target: "/notify?topic=bad%20topic", body: `{"title":"Hi","source":"gatus/api"}`},
+		{name: "over 900 chars", target: "/notify", body: `{"title":"Hi","source":"gatus/api","topic":"` + strings.Repeat("a", 901) + `"}`},
 	} {
 		t.Run("rejects invalid topic: "+tc.name, func(t *testing.T) {
 			sender := &fakeFCMSender{}
-			h := NewHandler(Config{Secret: "super-secret"}, sender)
+			h := NewHandler(testConfig(), sender)
 
-			req := httptest.NewRequest(http.MethodPost, tc.target, strings.NewReader(tc.body))
-			req.Header.Set("Authorization", "Bearer super-secret")
-			rec := httptest.NewRecorder()
-			h.ServeHTTP(rec, req)
+			rec := post(h, tc.target, tc.body, map[string]string{"Authorization": "Bearer tok-neo2"})
 
 			if rec.Code != http.StatusBadRequest {
 				t.Fatalf("expected 400, got %d (%s)", rec.Code, rec.Body.String())
@@ -814,4 +1120,160 @@ func TestNotify_TopicOverrideFallbackAndValidation(t *testing.T) {
 			}
 		})
 	}
+}
+
+func writeConfigFile(t *testing.T, content string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "ting.json")
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	return path
+}
+
+func configEnv(configPath, creds string) func(string) string {
+	return func(k string) string {
+		switch k {
+		case "TING_CONFIG":
+			return configPath
+		case "FIREBASE_CREDENTIALS_FILE":
+			return creds
+		default:
+			return ""
+		}
+	}
+}
+
+const validConfigJSON = `{
+  "sources": [{"name": "gatus/api"}, {"name": "gatus/db"}, {"name": "cron"}],
+  "tokens": [
+    {"label": "neo2", "token": "tok-neo2", "sources": ["gatus/api", "gatus/db"]},
+    {"label": "backup", "token": "tok-backup", "sources": ["cron"]}
+  ]
+}`
+
+func TestLoadConfig_ReadsConfigFileAndAppliesDefaults(t *testing.T) {
+	path := writeConfigFile(t, validConfigJSON)
+	cfg, creds, err := loadConfig(configEnv(path, "/tmp/sa.json"))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if cfg.Topic != "alerts" || cfg.Port != "8080" || creds != "/tmp/sa.json" {
+		t.Fatalf("unexpected config: %+v creds=%q", cfg, creds)
+	}
+	if len(cfg.Tokens) != 2 {
+		t.Fatalf("expected 2 tokens, got %d", len(cfg.Tokens))
+	}
+	if cfg.Tokens[0].Label != "neo2" || cfg.Tokens[0].Token != "tok-neo2" ||
+		strings.Join(cfg.Tokens[0].Sources, ",") != "gatus/api,gatus/db" {
+		t.Errorf("unexpected first token: %+v", cfg.Tokens[0])
+	}
+
+	env := configEnv(path, "/tmp/sa.json")
+	cfg, _, err = loadConfig(func(k string) string {
+		switch k {
+		case "FCM_TOPIC":
+			return "homelab"
+		case "PORT":
+			return "9000"
+		default:
+			return env(k)
+		}
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if cfg.Topic != "homelab" || cfg.Port != "9000" {
+		t.Errorf("expected env topic/port overrides, got topic=%q port=%q", cfg.Topic, cfg.Port)
+	}
+}
+
+func TestLoadConfig_RequiresEnvVars(t *testing.T) {
+	_, _, err := loadConfig(func(string) string { return "" })
+	if err == nil || !strings.Contains(err.Error(), "TING_CONFIG") {
+		t.Fatalf("expected TING_CONFIG error, got %v", err)
+	}
+
+	path := writeConfigFile(t, validConfigJSON)
+	_, _, err = loadConfig(func(k string) string {
+		if k == "TING_CONFIG" {
+			return path
+		}
+		return ""
+	})
+	if err == nil || !strings.Contains(err.Error(), "FIREBASE_CREDENTIALS_FILE") {
+		t.Fatalf("expected FIREBASE_CREDENTIALS_FILE error, got %v", err)
+	}
+}
+
+func TestLoadConfig_AllowsUnknownFieldsUnlinkedSourcesAndDuplicateLabels(t *testing.T) {
+	path := writeConfigFile(t, `{
+  "version": 99,
+  "sources": [{"name": "gatus/api", "icon": "x"}, {"name": "spare"}],
+  "tokens": [
+    {"label": "neo2", "token": "a", "sources": ["gatus/api"], "note": "rotating"},
+    {"label": "neo2", "token": "b", "sources": ["gatus/api"]}
+  ]
+}`)
+	cfg, _, err := loadConfig(configEnv(path, "/tmp/sa.json"))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(cfg.Tokens) != 2 {
+		t.Fatalf("expected 2 tokens, got %d", len(cfg.Tokens))
+	}
+}
+
+func TestLoadConfig_RejectsInvalidConfigs(t *testing.T) {
+	cases := []struct {
+		name    string
+		content string
+		want    string
+	}{
+		{name: "invalid json", content: `{not json`, want: "JSON"},
+		{name: "empty token list", content: `{"sources":[{"name":"a"}],"tokens":[]}`, want: "token"},
+		{name: "missing token list", content: `{"sources":[{"name":"a"}]}`, want: "token"},
+		{name: "invalid source name", content: `{"sources":[{"name":"bad name"}],"tokens":[{"label":"a","token":"t","sources":["bad name"]}]}`, want: "source"},
+		{name: "empty source name", content: `{"sources":[{"name":""}],"tokens":[{"label":"a","token":"t","sources":[""]}]}`, want: "source"},
+		{name: "over-long source name", content: `{"sources":[{"name":"` + strings.Repeat("a", 65) + `"}],"tokens":[{"label":"a","token":"t","sources":["` + strings.Repeat("a", 65) + `"]}]}`, want: "source"},
+		{name: "duplicate source name", content: `{"sources":[{"name":"a"},{"name":"a"}],"tokens":[{"label":"a","token":"t","sources":["a"]}]}`, want: "source"},
+		{name: "token references unknown source", content: `{"sources":[{"name":"a"}],"tokens":[{"label":"a","token":"t","sources":["b"]}]}`, want: "source"},
+		{name: "token links no sources", content: `{"sources":[{"name":"a"}],"tokens":[{"label":"a","token":"t","sources":[]}]}`, want: "source"},
+		{name: "token missing sources", content: `{"sources":[{"name":"a"}],"tokens":[{"label":"a","token":"t"}]}`, want: "source"},
+		{name: "missing label", content: `{"sources":[{"name":"a"}],"tokens":[{"token":"t","sources":["a"]}]}`, want: "label"},
+		{name: "invalid label chars", content: `{"sources":[{"name":"a"}],"tokens":[{"label":"bad label","token":"t","sources":["a"]}]}`, want: "label"},
+		{name: "over-long label", content: `{"sources":[{"name":"a"}],"tokens":[{"label":"` + strings.Repeat("l", 65) + `","token":"t","sources":["a"]}]}`, want: "label"},
+		{name: "missing token value", content: `{"sources":[{"name":"a"}],"tokens":[{"label":"l","sources":["a"]}]}`, want: "token"},
+		{name: "empty token value", content: `{"sources":[{"name":"a"}],"tokens":[{"label":"l","token":"","sources":["a"]}]}`, want: "token"},
+		{name: "duplicate token value", content: `{"sources":[{"name":"a"}],"tokens":[{"label":"l1","token":"same","sources":["a"]},{"label":"l2","token":"same","sources":["a"]}]}`, want: "duplicate"},
+		{name: "token lists the same source twice", content: `{"sources":[{"name":"a"}],"tokens":[{"label":"l","token":"t","sources":["a","a"]}]}`, want: "duplicate"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := writeConfigFile(t, tc.content)
+			_, _, err := loadConfig(configEnv(path, "/tmp/sa.json"))
+			if err == nil {
+				t.Fatalf("expected error, got nil")
+			}
+			if !strings.Contains(strings.ToLower(err.Error()), strings.ToLower(tc.want)) {
+				t.Errorf("expected error mentioning %q, got %v", tc.want, err)
+			}
+		})
+	}
+
+	t.Run("missing config file", func(t *testing.T) {
+		missing := filepath.Join(t.TempDir(), "absent.json")
+		_, _, err := loadConfig(configEnv(missing, "/tmp/sa.json"))
+		if err == nil {
+			t.Fatalf("expected error for missing config file, got nil")
+		}
+	})
+
+	t.Run("unreadable config path is a directory", func(t *testing.T) {
+		_, _, err := loadConfig(configEnv(t.TempDir(), "/tmp/sa.json"))
+		if err == nil {
+			t.Fatalf("expected error for unreadable config file, got nil")
+		}
+	})
 }
