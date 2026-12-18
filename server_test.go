@@ -774,6 +774,9 @@ func TestGotifyMessage_Auth(t *testing.T) {
 				if len(sender.messages) != 1 {
 					t.Fatalf("expected 1 sent message, got %d", len(sender.messages))
 				}
+				if got := sender.messages[0].Data["label"]; got != "backup" {
+					t.Errorf("expected stamped label 'backup', got %q", got)
+				}
 			})
 		}
 	})
