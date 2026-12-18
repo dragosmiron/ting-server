@@ -17,5 +17,6 @@ FROM scratch
 COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/
 COPY --from=builder /out/ting-server /ting-server
 
+USER 65534:65534
 EXPOSE 8080
 ENTRYPOINT ["/ting-server"]
