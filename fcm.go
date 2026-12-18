@@ -103,7 +103,7 @@ func (s *HTTPFCMSender) Send(ctx context.Context, msg FCMMessage) error {
 			return err
 		}
 		if status == http.StatusUnauthorized {
-			s.invalidateToken()
+			s.invalidateToken(token)
 			if attempt == 0 {
 				continue
 			}
@@ -135,10 +135,12 @@ func (s *HTTPFCMSender) postFCM(ctx context.Context, token string, payload []byt
 	return resp.StatusCode, body, nil
 }
 
-func (s *HTTPFCMSender) invalidateToken() {
+func (s *HTTPFCMSender) invalidateToken(failedToken string) {
 	s.mu.Lock()
-	s.accessToken = ""
-	s.tokenExpiry = time.Time{}
+	if s.accessToken == failedToken {
+		s.accessToken = ""
+		s.tokenExpiry = time.Time{}
+	}
 	s.mu.Unlock()
 }
 

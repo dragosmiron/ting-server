@@ -1,6 +1,7 @@
 .env
 .env.*
 *service-account*.json
+*-firebase-adminsdk-*.json
 *.pem
 node_modules/
 __pycache__/
