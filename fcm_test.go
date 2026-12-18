@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"crypto"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
@@ -257,5 +259,51 @@ func TestHTTPFCMSender_RetriesOnceOn401AndErrorsOn500(t *testing.T) {
 	err = sender.Send(context.Background(), msg)
 	if err == nil || !strings.Contains(err.Error(), "500") {
 		t.Fatalf("expected 500 error on third call, got %v", err)
+	}
+}
+
+func TestParseRSAPrivateKey(t *testing.T) {
+	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("generate rsa key: %v", err)
+	}
+	pkcs1PEM := string(pem.EncodeToMemory(&pem.Block{
+		Type:  "RSA PRIVATE KEY",
+		Bytes: x509.MarshalPKCS1PrivateKey(rsaKey),
+	}))
+
+	ecKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate ecdsa key: %v", err)
+	}
+	ecDER, err := x509.MarshalPKCS8PrivateKey(ecKey)
+	if err != nil {
+		t.Fatalf("marshal ecdsa key: %v", err)
+	}
+	ecPEM := string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: ecDER}))
+	badDERPEM := string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: []byte("not-der")}))
+
+	for _, tc := range []struct {
+		name    string
+		pem     string
+		wantErr string
+	}{
+		{name: "accepts PKCS1 RSA key", pem: pkcs1PEM},
+		{name: "rejects non-PEM", pem: "not-pem", wantErr: "no PEM block"},
+		{name: "rejects non-RSA PKCS8 key", pem: ecPEM, wantErr: "not RSA"},
+		{name: "rejects corrupt DER", pem: badDERPEM, wantErr: "failed to parse"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := parseRSAPrivateKey(tc.pem)
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("expected error containing %q, got %v", tc.wantErr, err)
+				}
+				return
+			}
+			if err != nil || !got.PublicKey.Equal(&rsaKey.PublicKey) {
+				t.Fatalf("unexpected parse result: got=%v err=%v", got, err)
+			}
+		})
 	}
 }
