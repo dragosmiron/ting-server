@@ -2,7 +2,7 @@
 
 > **Work in progress:** This project is under active early development.
 
-Lightweight Go HTTP-to-FCM relay for self-hosted homelab alerting. Accepts webhooks from Gatus, `curl`, cron scripts, and Gotify clients, authenticates each caller with its own Token, and forwards `data`-only, high-priority pushes to Google Firebase Cloud Messaging (FCM) HTTP v1 using your own Firebase Service Account.
+Lightweight Go HTTP-to-FCM relay for self-hosted homelab alerting. Accepts webhooks from Gatus, `curl`, cron scripts, and Gotify/ntfy clients, authenticates each caller with its own Token, and forwards `data`-only, high-priority pushes to Google Firebase Cloud Messaging (FCM) HTTP v1 using your own Firebase Service Account.
 
 Pair with [ting-app](https://github.com/dragosmiron/ting-app) on Android under a **Bring-Your-Own-Firebase (BYOF)** setup: zero central server, ~0% battery overhead, and reliable Doze-mode delivery without battery optimization exemptions.
 
@@ -86,6 +86,9 @@ Authenticated via `Authorization: Bearer <token>` or `?token=<token>` using any 
 
 ### `POST /gotify/message`
 Gotify-compatible route. Authenticates via `X-Gotify-Key`, `Authorization: Bearer`, or `?token=`. The Source comes from `?source=` or `X-Source`, falling back to the Token's only linked Source — Gotify clients cannot set a Source, so a single-Source Token works unchanged, while a multi-Source Token must name one (there is no implicit `gotify` Source).
+
+### `POST`/`PUT /ntfy` and `POST`/`PUT /ntfy/{topic}`
+ntfy-compatible route. Authenticates via `Authorization: Bearer`, `?auth=`, or `?token=`. Accepts official ntfy JSON (`Content-Type: application/json`: `topic`, `title`, `message`, `priority`, `click`, `attach`; unknown fields ignored) or a raw text body with `Title`, `Priority`, `Click`, `Attach` (or `X-`-prefixed) headers, decoding RFC 2047-encoded header values. ntfy priorities map `1`/`2`/`min`/`low` → `low`, `3`/`default` (or omitted) → `normal`, `4`/`high` → `high`, and `5`/`urgent`/`max` → `urgent`. The target FCM Topic comes from `{topic}`, otherwise JSON `topic`, otherwise `FCM_TOPIC`. The Source comes from `?source=` or `X-Source`, falling back to the Token's only linked Source (there is no implicit `ntfy` Source). Returns `200 OK` with minimal ntfy-shaped JSON (`id`, `event`).
 
 ## Caller Examples
 

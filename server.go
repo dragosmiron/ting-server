@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"io"
 	"log"
+	"mime"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -91,11 +92,15 @@ func NewHandler(cfg Config, sender FCMSender) http.Handler {
 	})
 	mux.HandleFunc("POST /notify", h.notify)
 	mux.HandleFunc("POST /gotify/message", h.gotifyMessage)
+	mux.HandleFunc("POST /ntfy", h.ntfy)
+	mux.HandleFunc("PUT /ntfy", h.ntfy)
+	mux.HandleFunc("POST /ntfy/{topic}", h.ntfy)
+	mux.HandleFunc("PUT /ntfy/{topic}", h.ntfy)
 	return mux
 }
 
 func (h *handler) notify(w http.ResponseWriter, r *http.Request) {
-	tok, ok := h.authenticate(r, false)
+	tok, ok := h.authenticate(r, false, false)
 	if !ok {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
@@ -112,14 +117,8 @@ func (h *handler) notify(w http.ResponseWriter, r *http.Request) {
 		targetTopic = qTopic
 	}
 
-	querySource, queryOK := decodedQuerySource(r)
-	if !queryOK {
-		http.Error(w, "invalid source", http.StatusBadRequest)
-		return
-	}
-	source, status, msg := resolveSource(tok, querySource, r.Header.Get("X-Source"), alert.Source)
-	if status != 0 {
-		http.Error(w, msg, status)
+	source, ok := h.requestSource(w, r, tok, alert.Source)
+	if !ok {
 		return
 	}
 	alert.Source = source
@@ -135,7 +134,7 @@ func (h *handler) notify(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *handler) gotifyMessage(w http.ResponseWriter, r *http.Request) {
-	tok, ok := h.authenticate(r, true)
+	tok, ok := h.authenticate(r, true, false)
 	if !ok {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
@@ -147,14 +146,8 @@ func (h *handler) gotifyMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	querySource, queryOK := decodedQuerySource(r)
-	if !queryOK {
-		http.Error(w, "invalid source", http.StatusBadRequest)
-		return
-	}
-	source, status, msg := resolveSource(tok, querySource, r.Header.Get("X-Source"), "")
-	if status != 0 {
-		http.Error(w, msg, status)
+	source, ok := h.requestSource(w, r, tok, "")
+	if !ok {
 		return
 	}
 
@@ -224,6 +217,137 @@ func decodeJSON(r *http.Request, dst any, disallowUnknown bool) bool {
 	return dec.Decode(&struct{}{}) == io.EOF
 }
 
+func (h *handler) ntfy(w http.ResponseWriter, r *http.Request) {
+	tok, ok := h.authenticate(r, false, true)
+	if !ok {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+
+	req, ok := decodeNtfyRequest(r)
+	if !ok || req == nil {
+		http.Error(w, "invalid ntfy payload", http.StatusBadRequest)
+		return
+	}
+
+	source, ok := h.requestSource(w, r, tok, "")
+	if !ok {
+		return
+	}
+
+	alert := Alert{
+		Title:    req.Title,
+		Body:     req.Message,
+		Priority: mapNtfyPriority(req.Priority.raw),
+		Source:   source,
+		URL:      req.Click,
+		Image:    req.Attach,
+	}
+	targetTopic := r.PathValue("topic")
+	if targetTopic == "" {
+		targetTopic = req.Topic
+	}
+
+	if status, msg := dispatchAlert(r.Context(), h.sender, h.topic, targetTopic, alert, tok.label); status != 0 {
+		http.Error(w, msg, status)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_ = json.NewEncoder(w).Encode(ntfyResponse{ID: "1", Event: "message"})
+}
+
+type ntfyPayload struct {
+	Topic    string       `json:"topic"`
+	Title    string       `json:"title"`
+	Message  string       `json:"message"`
+	Priority ntfyPriority `json:"priority"`
+	Click    string       `json:"click"`
+	Attach   string       `json:"attach"`
+}
+
+type ntfyPriority struct {
+	raw string
+}
+
+func (p *ntfyPriority) UnmarshalJSON(data []byte) error {
+	trimmed := strings.TrimSpace(string(data))
+	if trimmed == "" || trimmed == "null" {
+		return nil
+	}
+	if trimmed[0] == '"' {
+		var s string
+		if err := json.Unmarshal(data, &s); err != nil {
+			return err
+		}
+		p.raw = s
+		return nil
+	}
+	var n json.Number
+	if err := json.Unmarshal(data, &n); err != nil {
+		return err
+	}
+	p.raw = n.String()
+	return nil
+}
+
+type ntfyResponse struct {
+	ID    string `json:"id"`
+	Event string `json:"event"`
+}
+
+func decodeNtfyRequest(r *http.Request) (*ntfyPayload, bool) {
+	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type"))), "application/json") {
+		var req *ntfyPayload
+		if !decodeJSON(r, &req, false) || req == nil {
+			return nil, false
+		}
+		return req, true
+	}
+
+	body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	if err != nil {
+		return nil, false
+	}
+	return &ntfyPayload{
+		Title:    decodedNtfyHeader(r, "Title", "X-Title"),
+		Message:  string(body),
+		Priority: ntfyPriority{raw: decodedNtfyHeader(r, "Priority", "X-Priority")},
+		Click:    decodedNtfyHeader(r, "Click", "X-Click"),
+		Attach:   decodedNtfyHeader(r, "Attach", "X-Attach"),
+	}, true
+}
+
+func decodedNtfyHeader(r *http.Request, names ...string) string {
+	for _, name := range names {
+		value := r.Header.Get(name)
+		if value == "" {
+			continue
+		}
+		if decoded, err := (&mime.WordDecoder{}).DecodeHeader(value); err == nil {
+			return decoded
+		}
+		return value
+	}
+	return ""
+}
+
+func mapNtfyPriority(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "3", "default":
+		return "normal"
+	case "1", "2", "min", "low":
+		return "low"
+	case "4", "high":
+		return "high"
+	case "5", "urgent", "max":
+		return "urgent"
+	default:
+		return strings.ToLower(strings.TrimSpace(raw))
+	}
+}
+
 func mapGotifyPriority(p *int) string {
 	if p == nil {
 		return "normal"
@@ -290,8 +414,8 @@ func dispatchAlert(ctx context.Context, sender FCMSender, defaultTopic, topic st
 	return 0, ""
 }
 
-func (h *handler) authenticate(r *http.Request, acceptGotifyKey bool) (*authToken, bool) {
-	presented := presentedToken(r, acceptGotifyKey)
+func (h *handler) authenticate(r *http.Request, acceptGotifyKey, acceptNtfyAuth bool) (*authToken, bool) {
+	presented := presentedToken(r, acceptGotifyKey, acceptNtfyAuth)
 	if presented == "" {
 		return nil, false
 	}
@@ -306,7 +430,7 @@ func (h *handler) authenticate(r *http.Request, acceptGotifyKey bool) (*authToke
 	return matched, matched != nil
 }
 
-func presentedToken(r *http.Request, acceptGotifyKey bool) string {
+func presentedToken(r *http.Request, acceptGotifyKey, acceptNtfyAuth bool) string {
 	if auth := r.Header.Get("Authorization"); strings.HasPrefix(auth, "Bearer ") {
 		return strings.TrimPrefix(auth, "Bearer ")
 	}
@@ -315,7 +439,27 @@ func presentedToken(r *http.Request, acceptGotifyKey bool) string {
 			return v
 		}
 	}
+	if acceptNtfyAuth {
+		if v := r.URL.Query().Get("auth"); v != "" {
+			return v
+		}
+	}
 	return r.URL.Query().Get("token")
+}
+
+// requestSource resolves the request Source for tok or writes the HTTP error.
+func (h *handler) requestSource(w http.ResponseWriter, r *http.Request, tok *authToken, bodySource string) (string, bool) {
+	querySource, queryOK := decodedQuerySource(r)
+	if !queryOK {
+		http.Error(w, "invalid source", http.StatusBadRequest)
+		return "", false
+	}
+	source, status, msg := resolveSource(tok, querySource, r.Header.Get("X-Source"), bodySource)
+	if status != 0 {
+		http.Error(w, msg, status)
+		return "", false
+	}
+	return source, true
 }
 
 // decodedQuerySource reads ?source=. url.Values would silently drop a malformed

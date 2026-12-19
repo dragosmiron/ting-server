@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"mime"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -1050,6 +1051,631 @@ func TestGotifyMessage_SourceResolution(t *testing.T) {
 		}
 		if msg := sender.messages[0]; msg.Data["body"] != "" {
 			t.Errorf("expected empty body, got %q", msg.Data["body"])
+		}
+	})
+}
+
+func ntfyRequest(h http.Handler, method, target, body string, headers map[string]string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(method, target, strings.NewReader(body))
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	return rec
+}
+
+func TestNtfy_Auth(t *testing.T) {
+	t.Run("accepts Bearer, auth, and token credentials with POST and PUT", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			method  string
+			target  string
+			headers map[string]string
+		}{
+			{
+				name:    "bearer POST",
+				method:  http.MethodPost,
+				target:  "/ntfy",
+				headers: map[string]string{"Authorization": "Bearer tok-backup"},
+			},
+			{
+				name:   "auth query PUT",
+				method: http.MethodPut,
+				target: "/ntfy/backups?auth=tok-backup",
+			},
+			{
+				name:   "token query POST",
+				method: http.MethodPost,
+				target: "/ntfy?token=tok-backup",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				sender := &fakeFCMSender{}
+				h := NewHandler(testConfig(), sender)
+
+				rec := ntfyRequest(h, tc.method, tc.target, "ping", tc.headers)
+
+				if rec.Code != http.StatusOK {
+					t.Fatalf("expected 200, got %d (%s)", rec.Code, rec.Body.String())
+				}
+				if len(sender.messages) != 1 {
+					t.Fatalf("expected 1 sent message, got %d", len(sender.messages))
+				}
+				if got := sender.messages[0].Data["label"]; got != "backup" {
+					t.Errorf("expected stamped label 'backup', got %q", got)
+				}
+			})
+		}
+	})
+
+	t.Run("rejects missing or invalid credentials", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			target  string
+			headers map[string]string
+		}{
+			{name: "no credentials", target: "/ntfy"},
+			{name: "wrong bearer", target: "/ntfy", headers: map[string]string{"Authorization": "Bearer wrong"}},
+			{name: "previous shared secret", target: "/ntfy", headers: map[string]string{"Authorization": "Bearer super-secret"}},
+			{name: "wrong auth query", target: "/ntfy?auth=wrong"},
+			{name: "wrong token query", target: "/ntfy?token=wrong"},
+			{name: "gotify key not accepted", target: "/ntfy", headers: map[string]string{"X-Gotify-Key": "tok-backup"}},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				sender := &fakeFCMSender{}
+				h := NewHandler(testConfig(), sender)
+
+				rec := ntfyRequest(h, http.MethodPost, tc.target, "ping", tc.headers)
+
+				if rec.Code != http.StatusUnauthorized {
+					t.Fatalf("expected 401, got %d", rec.Code)
+				}
+				if len(sender.messages) != 0 {
+					t.Fatalf("expected 0 sent messages, got %d", len(sender.messages))
+				}
+			})
+		}
+	})
+}
+
+func TestNtfy_PayloadMappingAndResponse(t *testing.T) {
+	t.Run("decodes ntfy JSON, ignores unknown fields, maps fields, and returns ntfy JSON", func(t *testing.T) {
+		sender := &fakeFCMSender{}
+		cfg := testConfig()
+		cfg.Topic = "homelab"
+		h := NewHandler(cfg, sender)
+
+		body := `{
+			"topic": "backups",
+			"title": "Disk Full",
+			"message": "/var/log at 98%",
+			"priority": 4,
+			"click": "https://pve.example.com/alert",
+			"attach": "https://pve.example.com/chart.png",
+			"tags": ["warning"],
+			"actions": [{"action": "view"}]
+		}`
+		rec := ntfyRequest(
+			h,
+			http.MethodPost,
+			"/ntfy",
+			body,
+			map[string]string{
+				"Authorization": "Bearer tok-backup",
+				"Content-Type":  "application/json; charset=utf-8",
+			},
+		)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d (%s)", rec.Code, rec.Body.String())
+		}
+		if len(sender.messages) != 1 {
+			t.Fatalf("expected 1 sent message, got %d", len(sender.messages))
+		}
+
+		msg := sender.messages[0]
+		if msg.Topic != "backups" {
+			t.Errorf("expected topic 'backups', got %q", msg.Topic)
+		}
+		if msg.Data["title"] != "Disk Full" {
+			t.Errorf("unexpected title: %q", msg.Data["title"])
+		}
+		if msg.Data["body"] != "/var/log at 98%" {
+			t.Errorf("unexpected body: %q", msg.Data["body"])
+		}
+		if msg.Data["priority"] != "high" {
+			t.Errorf("expected priority 'high', got %q", msg.Data["priority"])
+		}
+		if msg.Data["source"] != "cron" {
+			t.Errorf("expected single-source fallback 'cron', got %q", msg.Data["source"])
+		}
+		if msg.Data["label"] != "backup" {
+			t.Errorf("expected stamped label 'backup', got %q", msg.Data["label"])
+		}
+		if msg.Data["url"] != "https://pve.example.com/alert" {
+			t.Errorf("unexpected url: %q", msg.Data["url"])
+		}
+		if msg.Data["image"] != "https://pve.example.com/chart.png" {
+			t.Errorf("unexpected image: %q", msg.Data["image"])
+		}
+
+		var resp struct {
+			ID    string `json:"id"`
+			Event string `json:"event"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("unmarshal response: %v", err)
+		}
+		if resp.ID == "" {
+			t.Error("expected non-empty id")
+		}
+		if resp.Event != "message" {
+			t.Errorf("expected event 'message', got %q", resp.Event)
+		}
+	})
+
+	t.Run("maps ntfy priority numbers and aliases", func(t *testing.T) {
+		cases := []struct {
+			name     string
+			priority string
+			want     string
+		}{
+			{name: "omitted -> normal", want: "normal"},
+			{name: "1 -> low", priority: "1", want: "low"},
+			{name: "2 -> low", priority: "2", want: "low"},
+			{name: "min -> low", priority: `"min"`, want: "low"},
+			{name: "low -> low", priority: `"low"`, want: "low"},
+			{name: "3 -> normal", priority: "3", want: "normal"},
+			{name: "default -> normal", priority: `"default"`, want: "normal"},
+			{name: "4 -> high", priority: "4", want: "high"},
+			{name: "high -> high", priority: `"high"`, want: "high"},
+			{name: "5 -> urgent", priority: "5", want: "urgent"},
+			{name: "urgent -> urgent", priority: `"urgent"`, want: "urgent"},
+			{name: "max -> urgent", priority: `"max"`, want: "urgent"},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				sender := &fakeFCMSender{}
+				h := NewHandler(testConfig(), sender)
+
+				body := `{"title":"T"}`
+				if tc.priority != "" {
+					body = `{"title":"T","priority":` + tc.priority + `}`
+				}
+				rec := ntfyRequest(h, http.MethodPost, "/ntfy", body, map[string]string{
+					"Authorization": "Bearer tok-backup",
+					"Content-Type":  "application/json",
+				})
+
+				if rec.Code != http.StatusOK {
+					t.Fatalf("expected 200, got %d (%s)", rec.Code, rec.Body.String())
+				}
+				if got := sender.messages[0].Data["priority"]; got != tc.want {
+					t.Errorf("expected priority %q, got %q", tc.want, got)
+				}
+			})
+		}
+
+		t.Run("rejects unknown priority alias and out-of-range numbers", func(t *testing.T) {
+			for _, raw := range []string{`"extreme"`, "6", "0"} {
+				sender := &fakeFCMSender{}
+				h := NewHandler(testConfig(), sender)
+
+				rec := ntfyRequest(h, http.MethodPost, "/ntfy", `{"title":"T","priority":`+raw+`}`, map[string]string{
+					"Authorization": "Bearer tok-backup",
+					"Content-Type":  "application/json",
+				})
+
+				if rec.Code != http.StatusBadRequest {
+					t.Fatalf("expected 400 for priority %s, got %d (%s)", raw, rec.Code, rec.Body.String())
+				}
+				if len(sender.messages) != 0 {
+					t.Fatalf("expected 0 sent messages, got %d", len(sender.messages))
+				}
+			}
+		})
+	})
+
+	t.Run("accepts raw text bodies with standard and X- headers", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			headers map[string]string
+			wantPr  string
+		}{
+			{
+				name: "standard headers",
+				headers: map[string]string{
+					"Title":    "Raw Alert",
+					"Priority": "5",
+					"Click":    "https://example.com/a",
+					"Attach":   "https://example.com/b.png",
+				},
+				wantPr: "urgent",
+			},
+			{
+				name: "X- aliases",
+				headers: map[string]string{
+					"X-Title":    "X Alert",
+					"X-Priority": "high",
+					"X-Click":    "https://example.com/x",
+					"X-Attach":   "https://example.com/x.png",
+				},
+				wantPr: "high",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				sender := &fakeFCMSender{}
+				h := NewHandler(testConfig(), sender)
+
+				tc.headers["Authorization"] = "Bearer tok-backup"
+				rec := ntfyRequest(h, http.MethodPost, "/ntfy", "line one\nline two", tc.headers)
+
+				if rec.Code != http.StatusOK {
+					t.Fatalf("expected 200, got %d (%s)", rec.Code, rec.Body.String())
+				}
+				msg := sender.messages[0]
+				if msg.Data["body"] != "line one\nline two" {
+					t.Errorf("unexpected body: %q", msg.Data["body"])
+				}
+				if msg.Data["priority"] != tc.wantPr {
+					t.Errorf("expected priority %q, got %q", tc.wantPr, msg.Data["priority"])
+				}
+				if !strings.HasPrefix(msg.Data["url"], "https://example.com/") || msg.Data["url"] == "" {
+					t.Errorf("unexpected url: %q", msg.Data["url"])
+				}
+				if !strings.HasPrefix(msg.Data["image"], "https://example.com/") || !strings.HasSuffix(msg.Data["image"], ".png") {
+					t.Errorf("unexpected image: %q", msg.Data["image"])
+				}
+			})
+		}
+	})
+
+	t.Run("decodes RFC 2047 header values", func(t *testing.T) {
+		sender := &fakeFCMSender{}
+		h := NewHandler(testConfig(), sender)
+		encoded := func(s string) string { return mime.BEncoding.Encode("UTF-8", s) }
+
+		rec := ntfyRequest(h, http.MethodPost, "/ntfy", "body", map[string]string{
+			"Authorization": "Bearer tok-backup",
+			"Title":         encoded("Café ☕"),
+			"Priority":      encoded("high"),
+			"Click":         encoded("https://example.com/café"),
+			"Attach":        encoded("https://example.com/chart.png"),
+		})
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d (%s)", rec.Code, rec.Body.String())
+		}
+		msg := sender.messages[0]
+		if msg.Data["title"] != "Café ☕" {
+			t.Errorf("expected decoded title, got %q", msg.Data["title"])
+		}
+		if msg.Data["priority"] != "high" {
+			t.Errorf("expected decoded priority 'high', got %q", msg.Data["priority"])
+		}
+		if msg.Data["url"] != "https://example.com/café" {
+			t.Errorf("expected decoded url, got %q", msg.Data["url"])
+		}
+		if msg.Data["image"] != "https://example.com/chart.png" {
+			t.Errorf("expected decoded image, got %q", msg.Data["image"])
+		}
+	})
+
+	t.Run("allows empty message and raw body", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			body    string
+			headers map[string]string
+		}{
+			{
+				name: "JSON without message",
+				body: `{"title":"Only title"}`,
+				headers: map[string]string{
+					"Authorization": "Bearer tok-backup",
+					"Content-Type":  "application/json",
+				},
+			},
+			{
+				name: "raw empty body",
+				body: "",
+				headers: map[string]string{
+					"Authorization": "Bearer tok-backup",
+					"Title":         "Ping",
+				},
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				sender := &fakeFCMSender{}
+				h := NewHandler(testConfig(), sender)
+
+				rec := ntfyRequest(h, http.MethodPost, "/ntfy", tc.body, tc.headers)
+
+				if rec.Code != http.StatusOK {
+					t.Fatalf("expected 200, got %d (%s)", rec.Code, rec.Body.String())
+				}
+				if msg := sender.messages[0]; msg.Data["body"] != "" {
+					t.Errorf("expected empty body, got %q", msg.Data["body"])
+				}
+			})
+		}
+	})
+
+	t.Run("rejects malformed JSON with 400", func(t *testing.T) {
+		for _, body := range []string{"", "null", "{bad", `{"a":1}{"a":2}`} {
+			sender := &fakeFCMSender{}
+			h := NewHandler(testConfig(), sender)
+
+			rec := ntfyRequest(h, http.MethodPost, "/ntfy", body, map[string]string{
+				"Authorization": "Bearer tok-backup",
+				"Content-Type":  "application/json",
+			})
+
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("expected 400 for %q, got %d", body, rec.Code)
+			}
+			if len(sender.messages) != 0 {
+				t.Fatalf("expected 0 sent messages, got %d", len(sender.messages))
+			}
+		}
+	})
+}
+
+func TestNtfy_TruncatesOversizedBodyWithin4096Bytes(t *testing.T) {
+	sender := &fakeFCMSender{}
+	h := NewHandler(testConfig(), sender)
+
+	payload, _ := json.Marshal(map[string]string{
+		"title":   "Disk Full",
+		"message": strings.Repeat("a", 5000),
+	})
+	rec := ntfyRequest(
+		h,
+		http.MethodPost,
+		"/ntfy",
+		string(payload),
+		map[string]string{
+			"Authorization": "Bearer tok-backup",
+			"Content-Type":  "application/json",
+		},
+	)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	if len(sender.messages) != 1 {
+		t.Fatalf("expected 1 sent message, got %d", len(sender.messages))
+	}
+	msg := sender.messages[0]
+	gotBody := msg.Data["body"]
+	if !strings.HasSuffix(gotBody, "…") {
+		t.Errorf("expected truncated body to end with '…', got tail %q", gotBody[max(0, len(gotBody)-10):])
+	}
+	if !utf8.ValidString(gotBody) {
+		t.Errorf("truncated body is not valid UTF-8")
+	}
+	raw, err := json.Marshal(msg.Data)
+	if err != nil {
+		t.Fatalf("marshal data: %v", err)
+	}
+	if len(raw) > 4096 {
+		t.Errorf("serialized data payload %d bytes exceeds 4096", len(raw))
+	}
+	if len(raw) < 3900 {
+		t.Errorf("serialized data payload %d bytes was over-truncated", len(raw))
+	}
+	if msg.Data["label"] != "backup" {
+		t.Errorf("expected stamped label preserved after truncation, got %q", msg.Data["label"])
+	}
+}
+
+func TestNtfy_TopicRouting(t *testing.T) {
+	cases := []struct {
+		name    string
+		method  string
+		target  string
+		body    string
+		headers map[string]string
+		want    string
+	}{
+		{
+			name:   "path topic with POST",
+			method: http.MethodPost,
+			target: "/ntfy/backups",
+			body:   "hi",
+			want:   "backups",
+		},
+		{
+			name:   "path topic with PUT",
+			method: http.MethodPut,
+			target: "/ntfy/proxmox",
+			body:   "hi",
+			want:   "proxmox",
+		},
+		{
+			name:    "path topic overrides JSON topic",
+			method:  http.MethodPost,
+			target:  "/ntfy/backups",
+			body:    `{"topic":"proxmox","message":"hi"}`,
+			headers: map[string]string{"Content-Type": "application/json"},
+			want:    "backups",
+		},
+		{
+			name:    "JSON topic routes",
+			method:  http.MethodPost,
+			target:  "/ntfy",
+			body:    `{"topic":"proxmox","message":"hi"}`,
+			headers: map[string]string{"Content-Type": "application/json"},
+			want:    "proxmox",
+		},
+		{
+			name:   "falls back to configured topic",
+			method: http.MethodPost,
+			target: "/ntfy",
+			body:   "hi",
+			want:   "homelab",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			sender := &fakeFCMSender{}
+			cfg := testConfig()
+			cfg.Topic = "homelab"
+			h := NewHandler(cfg, sender)
+
+			headers := map[string]string{"Authorization": "Bearer tok-backup"}
+			for k, v := range tc.headers {
+				headers[k] = v
+			}
+			rec := ntfyRequest(h, tc.method, tc.target, tc.body, headers)
+
+			if rec.Code != http.StatusOK {
+				t.Fatalf("expected 200, got %d (%s)", rec.Code, rec.Body.String())
+			}
+			if got := sender.messages[0].Topic; got != tc.want {
+				t.Errorf("expected topic %q, got %q", tc.want, got)
+			}
+		})
+	}
+
+	invalid := []struct {
+		name   string
+		target string
+		body   string
+	}{
+		{name: "space in path topic", target: "/ntfy/bad%20topic", body: `{"message":"hi"}`},
+		{
+			name:   "slash in JSON topic",
+			target: "/ntfy",
+			body:   `{"topic":"bad/topic","message":"hi"}`,
+		},
+		{
+			name:   "over 900 chars in JSON topic",
+			target: "/ntfy",
+			body:   `{"topic":"` + strings.Repeat("a", 901) + `","message":"hi"}`,
+		},
+	}
+	for _, tc := range invalid {
+		t.Run("rejects invalid topic: "+tc.name, func(t *testing.T) {
+			sender := &fakeFCMSender{}
+			h := NewHandler(testConfig(), sender)
+
+			rec := ntfyRequest(h, http.MethodPost, tc.target, tc.body, map[string]string{
+				"Authorization": "Bearer tok-backup",
+				"Content-Type":  "application/json",
+			})
+
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("expected 400, got %d (%s)", rec.Code, rec.Body.String())
+			}
+			if !strings.Contains(rec.Body.String(), "invalid topic") {
+				t.Errorf("expected body to contain 'invalid topic', got %q", rec.Body.String())
+			}
+			if len(sender.messages) != 0 {
+				t.Fatalf("expected 0 sent messages, got %d", len(sender.messages))
+			}
+		})
+	}
+}
+
+func TestNtfy_SourceResolution(t *testing.T) {
+	t.Run("single-source token uses its only source when none named", func(t *testing.T) {
+		sender := &fakeFCMSender{}
+		h := NewHandler(testConfig(), sender)
+
+		rec := ntfyRequest(h, http.MethodPost, "/ntfy?auth=tok-backup", "ping", nil)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d (%s)", rec.Code, rec.Body.String())
+		}
+		if got := sender.messages[0].Data["source"]; got != "cron" {
+			t.Errorf("expected 'cron', got %q", got)
+		}
+	})
+
+	t.Run("multi-source token must name a source", func(t *testing.T) {
+		sender := &fakeFCMSender{}
+		h := NewHandler(testConfig(), sender)
+
+		rec := ntfyRequest(h, http.MethodPost, "/ntfy", "ping", map[string]string{
+			"Authorization": "Bearer tok-neo2",
+		})
+
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400, got %d (%s)", rec.Code, rec.Body.String())
+		}
+		if len(sender.messages) != 0 {
+			t.Fatalf("expected 0 sent messages, got %d", len(sender.messages))
+		}
+	})
+
+	t.Run("query and header sources follow precedence", func(t *testing.T) {
+		cases := []struct {
+			name   string
+			target string
+			header string
+			want   string
+		}{
+			{name: "query only", target: "/ntfy?source=gatus%2Fapi&auth=tok-neo2", want: "gatus/api"},
+			{name: "header only", target: "/ntfy?auth=tok-neo2", header: "gatus%2Fdb", want: "gatus/db"},
+			{name: "query beats header", target: "/ntfy?source=gatus%2Fapi&auth=tok-neo2", header: "gatus%2Fdb", want: "gatus/api"},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				sender := &fakeFCMSender{}
+				h := NewHandler(testConfig(), sender)
+
+				headers := map[string]string{}
+				if tc.header != "" {
+					headers["X-Source"] = tc.header
+				}
+				rec := ntfyRequest(h, http.MethodPost, tc.target, "ping", headers)
+
+				if rec.Code != http.StatusOK {
+					t.Fatalf("expected 200, got %d (%s)", rec.Code, rec.Body.String())
+				}
+				if got := sender.messages[0].Data["source"]; got != tc.want {
+					t.Errorf("expected source %q, got %q", tc.want, got)
+				}
+			})
+		}
+	})
+
+	t.Run("rejects unlinked, unregistered, and malformed sources", func(t *testing.T) {
+		cases := []struct {
+			name       string
+			target     string
+			header     string
+			wantStatus int
+		}{
+			{name: "unlinked source", target: "/ntfy?source=gatus%2Fapi&auth=tok-backup", wantStatus: http.StatusForbidden},
+			{name: "unregistered source", target: "/ntfy?source=nope&auth=tok-backup", wantStatus: http.StatusForbidden},
+			{name: "malformed source", target: "/ntfy?source=bad%20source&auth=tok-backup", wantStatus: http.StatusBadRequest},
+			{name: "bad header encoding", target: "/ntfy?auth=tok-backup", header: "gatus%2Gapi", wantStatus: http.StatusBadRequest},
+			{name: "bad query encoding", target: "/ntfy?source=%ZZ&auth=tok-backup", wantStatus: http.StatusBadRequest},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				sender := &fakeFCMSender{}
+				h := NewHandler(testConfig(), sender)
+
+				headers := map[string]string{}
+				if tc.header != "" {
+					headers["X-Source"] = tc.header
+				}
+				rec := ntfyRequest(h, http.MethodPost, tc.target, "ping", headers)
+
+				if rec.Code != tc.wantStatus {
+					t.Fatalf("expected %d, got %d (%s)", tc.wantStatus, rec.Code, rec.Body.String())
+				}
+				if len(sender.messages) != 0 {
+					t.Fatalf("expected 0 sent messages, got %d", len(sender.messages))
+				}
+			})
 		}
 	})
 }
