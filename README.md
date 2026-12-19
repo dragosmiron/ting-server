@@ -50,10 +50,10 @@ Pair with [ting-app](https://github.com/dragosmiron/ting-app) on Android under a
 ### `TING_CONFIG` schema
 
 - **`sources`**: array of `{ "name": "…" }`. Names match `[A-Za-z0-9_./-]{1,64}`, case-sensitive and unique. A Source may exist before any Token links to it.
-- **`tokens`**: array of `{ "label", "token", "sources" }`. `label` matches `[A-Za-z0-9_.-]{1,64}` and may repeat (two Tokens with the same label are handy during a rotation overlap); `token` is any non-empty secret string and must be unique; `sources` names one or more registered Sources, without repeats. Tokens and Sources are many-to-many.
+- **`tokens`**: array of `{ "label", "token", "sources" }`. `label` matches `[A-Za-z0-9_.-]{1,64}` and may repeat (two Tokens with the same label are handy during a rotation overlap); `token` is any non-empty secret string and must be unique; `sources` names one or more registered Sources; repeated names are ignored. Tokens and Sources are many-to-many.
 - Unknown JSON fields are ignored.
 
-Startup refuses to run when the file is missing or unreadable, the JSON is invalid, the Token list is empty, a Source name or Token Label is invalid, a Source is duplicated, a Token secret is missing or duplicated, or a Token links no Sources, repeats a Source, or links an unknown Source.
+Startup refuses to run when the file is missing or unreadable, the JSON is invalid, the Token list is empty, a Source name or Token Label is invalid, a Source is duplicated, a Token secret is missing or duplicated, or a Token links no Sources or links an unknown Source.
 
 ### Token lifecycle
 
@@ -88,7 +88,7 @@ Authenticated via `Authorization: Bearer <token>` or `?token=<token>` using any 
 Gotify-compatible route. Authenticates via `X-Gotify-Key`, `Authorization: Bearer`, or `?token=`. The Source comes from `?source=` or `X-Source`, falling back to the Token's only linked Source — Gotify clients cannot set a Source, so a single-Source Token works unchanged, while a multi-Source Token must name one (there is no implicit `gotify` Source).
 
 ### `POST`/`PUT /ntfy` and `POST`/`PUT /ntfy/{topic}`
-ntfy-compatible route. Authenticates via `Authorization: Bearer`, `?auth=`, or `?token=`. Accepts official ntfy JSON (`Content-Type: application/json`: `topic`, `title`, `message`, `priority`, `click`, `attach`; unknown fields ignored) or a raw text body with `Title`, `Priority`, `Click`, `Attach` (or `X-`-prefixed) headers, decoding RFC 2047-encoded header values. ntfy priorities map `1`/`2`/`min`/`low` → `low`, `3`/`default` (or omitted) → `normal`, `4`/`high` → `high`, and `5`/`urgent`/`max` → `urgent`. The target FCM Topic comes from `{topic}`, otherwise JSON `topic`, otherwise `FCM_TOPIC`. The Source comes from `?source=` or `X-Source`, falling back to the Token's only linked Source (there is no implicit `ntfy` Source). Returns `200 OK` with minimal ntfy-shaped JSON (`id`, `event`).
+ntfy-compatible route. Authenticates via `Authorization: Bearer`, `?auth=`, or `?token=`. Accepts official ntfy JSON (`Content-Type: application/json`: `topic`, `title`, `message`, `priority`, `click`, `attach`; unknown fields ignored) or a raw text body with `Title`, `Priority`, `Click`, `Attach` (or `X-`-prefixed) headers, decoding RFC 2047-encoded header values. ntfy priorities map `1`/`2`/`min`/`low` → `low`, `3`/`default` (or omitted) → `normal`, `4`/`high` → `high`, and `5`/`urgent`/`max` → `urgent`. The FCM Topic comes from `{topic}`, otherwise JSON `topic`, otherwise `FCM_TOPIC`. The Source comes from `?source=` or `X-Source`, falling back to the Token's only linked Source (there is no implicit `ntfy` Source). Returns `200 OK` with minimal ntfy-shaped JSON (`id`, `event`).
 
 ## Caller Examples
 

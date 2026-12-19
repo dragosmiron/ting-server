@@ -1875,7 +1875,6 @@ func TestLoadConfig_RejectsInvalidConfigs(t *testing.T) {
 		{name: "missing token value", content: `{"sources":[{"name":"a"}],"tokens":[{"label":"l","sources":["a"]}]}`, want: "token"},
 		{name: "empty token value", content: `{"sources":[{"name":"a"}],"tokens":[{"label":"l","token":"","sources":["a"]}]}`, want: "token"},
 		{name: "duplicate token value", content: `{"sources":[{"name":"a"}],"tokens":[{"label":"l1","token":"same","sources":["a"]},{"label":"l2","token":"same","sources":["a"]}]}`, want: "duplicate"},
-		{name: "token lists the same source twice", content: `{"sources":[{"name":"a"}],"tokens":[{"label":"l","token":"t","sources":["a","a"]}]}`, want: "duplicate"},
 	}
 
 	for _, tc := range cases {

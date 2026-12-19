@@ -71,16 +71,18 @@ func loadConfig(getenv func(string) string) (Config, string, error) {
 			return Config{}, "", fmt.Errorf("token %q links no source", t.Label)
 		}
 		seenSources := make(map[string]bool, len(t.Sources))
+		linkedSources := make([]string, 0, len(t.Sources))
 		for _, name := range t.Sources {
 			if !registry[name] {
 				return Config{}, "", fmt.Errorf("token %q links unknown source %q", t.Label, name)
 			}
 			if seenSources[name] {
-				return Config{}, "", fmt.Errorf("token %q lists duplicate source %q", t.Label, name)
+				continue
 			}
 			seenSources[name] = true
+			linkedSources = append(linkedSources, name)
 		}
-		tokens = append(tokens, Token{Label: t.Label, Token: t.Token, Sources: t.Sources})
+		tokens = append(tokens, Token{Label: t.Label, Token: t.Token, Sources: linkedSources})
 	}
 
 	topic := getenv("FCM_TOPIC")

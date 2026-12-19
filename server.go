@@ -112,9 +112,9 @@ func (h *handler) notify(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	targetTopic := alert.Topic
+	requestedTopic := alert.Topic
 	if qTopic := r.URL.Query().Get("topic"); qTopic != "" {
-		targetTopic = qTopic
+		requestedTopic = qTopic
 	}
 
 	source, ok := h.requestSource(w, r, tok, alert.Source)
@@ -123,7 +123,7 @@ func (h *handler) notify(w http.ResponseWriter, r *http.Request) {
 	}
 	alert.Source = source
 
-	if status, msg := dispatchAlert(r.Context(), h.sender, h.topic, targetTopic, *alert, tok.label); status != 0 {
+	if status, msg := dispatchAlert(r.Context(), h.sender, h.topic, requestedTopic, *alert, tok.label); status != 0 {
 		http.Error(w, msg, status)
 		return
 	}
@@ -243,12 +243,12 @@ func (h *handler) ntfy(w http.ResponseWriter, r *http.Request) {
 		URL:      req.Click,
 		Image:    req.Attach,
 	}
-	targetTopic := r.PathValue("topic")
-	if targetTopic == "" {
-		targetTopic = req.Topic
+	requestedTopic := r.PathValue("topic")
+	if requestedTopic == "" {
+		requestedTopic = req.Topic
 	}
 
-	if status, msg := dispatchAlert(r.Context(), h.sender, h.topic, targetTopic, alert, tok.label); status != 0 {
+	if status, msg := dispatchAlert(r.Context(), h.sender, h.topic, requestedTopic, alert, tok.label); status != 0 {
 		http.Error(w, msg, status)
 		return
 	}
