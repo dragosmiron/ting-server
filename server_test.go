@@ -250,7 +250,7 @@ func TestNotify_RejectsMalformedJSONAndUnknownPriority(t *testing.T) {
 }
 
 func TestNotify_CustomTopicAndExplicitPriorities(t *testing.T) {
-	for _, prio := range []string{"low", "normal", "high", "urgent"} {
+	for _, prio := range []string{"info", "low", "normal", "high", "urgent"} {
 		t.Run("priority_"+prio, func(t *testing.T) {
 			sender := &fakeFCMSender{}
 			cfg := testConfig()
@@ -796,7 +796,7 @@ func TestGotifyMessage_PayloadMappingAndResponse(t *testing.T) {
 			want string
 		}{
 			{name: "omitted", body: `{"title":"T"}`, want: "normal"},
-			{name: "0 -> low", body: `{"title":"T","priority":0}`, want: "low"},
+			{name: "0 -> info", body: `{"title":"T","priority":0}`, want: "info"},
 			{name: "3 -> low", body: `{"title":"T","priority":3}`, want: "low"},
 			{name: "4 -> normal", body: `{"title":"T","priority":4}`, want: "normal"},
 			{name: "6 -> normal", body: `{"title":"T","priority":6}`, want: "normal"},
@@ -1112,7 +1112,7 @@ func TestNtfy_PayloadMappingAndResponse(t *testing.T) {
 			{name: "omitted -> normal", want: "normal"},
 			{name: "1 -> low", priority: "1", want: "low"},
 			{name: "2 -> low", priority: "2", want: "low"},
-			{name: "min -> low", priority: `"min"`, want: "low"},
+			{name: "min -> info", priority: `"min"`, want: "info"},
 			{name: "low -> low", priority: `"low"`, want: "low"},
 			{name: "3 -> normal", priority: "3", want: "normal"},
 			{name: "default -> normal", priority: `"default"`, want: "normal"},

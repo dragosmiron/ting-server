@@ -369,7 +369,9 @@ func mapNtfyPriority(raw string) string {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "", "3", "default":
 		return "normal"
-	case "1", "2", "min", "low":
+	case "min":
+		return "info"
+	case "1", "2", "low":
 		return "low"
 	case "4", "high":
 		return "high"
@@ -385,6 +387,8 @@ func mapGotifyPriority(p *int) string {
 		return "normal"
 	}
 	switch {
+	case *p == 0:
+		return "info"
 	case *p <= 3:
 		return "low"
 	case *p <= 6:
@@ -411,7 +415,7 @@ func (h *handler) dispatchAlert(ctx context.Context, topic string, alert Alert, 
 		alert.Priority = "normal"
 	}
 	switch alert.Priority {
-	case "low", "normal", "high", "urgent":
+	case "info", "low", "normal", "high", "urgent":
 	default:
 		return http.StatusBadRequest, "invalid priority"
 	}
