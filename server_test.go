@@ -1714,6 +1714,13 @@ func TestTopicAllowlist_RejectsNonAllowedDestinations(t *testing.T) {
 			body:    `{"title":"T","message":"m"}`,
 			headers: map[string]string{"X-Gotify-Key": "tok-backup", "X-Topic": "secret-stream"},
 		},
+		{
+			name:    "ntfy json topic",
+			method:  http.MethodPost,
+			target:  "/ntfy",
+			body:    `{"topic":"secret-stream","message":"hi"}`,
+			headers: map[string]string{"Authorization": "Bearer tok-backup", "Content-Type": "application/json"},
+		},
 	}
 
 	for _, tc := range cases {
@@ -1825,6 +1832,12 @@ func TestTopicQuery_MalformedPercentEncodingReturns400(t *testing.T) {
 			target:  "/gotify/message?topic=%ZZ",
 			body:    `{"title":"T","message":"m"}`,
 			headers: map[string]string{"X-Gotify-Key": "tok-backup"},
+		},
+		{
+			name:    "gotify header topic",
+			target:  "/gotify/message",
+			body:    `{"title":"T","message":"m"}`,
+			headers: map[string]string{"X-Gotify-Key": "tok-backup", "X-Topic": "bad%ZZ"},
 		},
 	}
 
