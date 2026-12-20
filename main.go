@@ -15,7 +15,9 @@ import (
 )
 
 type fileConfig struct {
-	Sources []struct {
+	DefaultTopic string   `json:"default_topic"`
+	Topics       []string `json:"topics"`
+	Sources      []struct {
 		Name string `json:"name"`
 	} `json:"sources"`
 	Tokens []Token `json:"tokens"`
@@ -85,16 +87,37 @@ func loadConfig(getenv func(string) string) (Config, string, error) {
 		tokens = append(tokens, Token{Label: t.Label, Token: t.Token, Sources: linkedSources})
 	}
 
-	topic := getenv("FCM_TOPIC")
-	if topic == "" {
-		topic = "alerts"
+	if len(parsed.Topics) == 0 {
+		return Config{}, "", errors.New("TING_CONFIG requires a non-empty topics allowlist")
 	}
+	allowedTopics := make(map[string]bool, len(parsed.Topics))
+	for _, t := range parsed.Topics {
+		if !validTopicRe.MatchString(t) {
+			return Config{}, "", fmt.Errorf("invalid topic name %q", t)
+		}
+		if allowedTopics[t] {
+			return Config{}, "", fmt.Errorf("duplicate topic name %q", t)
+		}
+		allowedTopics[t] = true
+	}
+	defaultTopic := parsed.DefaultTopic
+	if defaultTopic == "" {
+		return Config{}, "", errors.New("TING_CONFIG requires default_topic")
+	}
+	if !validTopicRe.MatchString(defaultTopic) {
+		return Config{}, "", fmt.Errorf("invalid default_topic name %q", defaultTopic)
+	}
+	if !allowedTopics[defaultTopic] {
+		return Config{}, "", fmt.Errorf("default_topic %q is not in the topics allowlist", defaultTopic)
+	}
+
 	port := getenv("PORT")
 	if port == "" {
 		port = "8080"
 	}
 	return Config{
-		Topic:  topic,
+		Topic:  defaultTopic,
+		Topics: parsed.Topics,
 		Port:   port,
 		Tokens: tokens,
 	}, credsFile, nil
@@ -129,7 +152,7 @@ func main() {
 	defer stop()
 
 	go func() {
-		log.Printf("ting-server listening on :%s (topic=%s)", cfg.Port, cfg.Topic)
+		log.Printf("ting-server listening on :%s (default_topic=%s topics=[%s])", cfg.Port, cfg.Topic, strings.Join(cfg.Topics, ", "))
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Fatalf("server error: %v", err)
 		}

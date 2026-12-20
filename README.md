@@ -10,7 +10,7 @@ Pair with [ting-app](https://github.com/dragosmiron/ting-app) on Android under a
 
 1. Homelab tools `POST /notify` with their own Token and a JSON Alert payload whose `source` is a registered Source linked to that Token.
 2. `ting-server` signs RS256 OAuth2 JWTs using your Firebase Service Account JSON and caches the access token.
-3. `ting-server` publishes a `data`-only FCM HTTP v1 message with `android.priority: "high"` to your configured FCM `Topic` (`alerts` by default), stamped with the Token's `label`.
+3. `ting-server` publishes a `data`-only FCM HTTP v1 message with `android.priority: "high"` to the resolved FCM Topic — the request's `topic` override when it is in the configured `topics` allowlist, otherwise `default_topic` — stamped with the Token's `label`.
 
 ## Quick Start (Docker Compose)
 
@@ -19,6 +19,8 @@ Pair with [ting-app](https://github.com/dragosmiron/ting-app) on Android under a
 
    ```json
    {
+     "default_topic": "alerts",
+     "topics": ["alerts", "test"],
      "sources": [{ "name": "gatus/api" }, { "name": "gatus/db" }, { "name": "cron" }],
      "tokens": [
        { "label": "neo2", "token": "<openssl rand -hex 32>", "sources": ["gatus/api", "gatus/db"] },
@@ -36,24 +38,85 @@ Pair with [ting-app](https://github.com/dragosmiron/ting-app) on Android under a
    curl http://localhost:8080/healthz
    ```
 
+## Quick Start (bare binary + systemd)
+
+For a VM, LXC, or bare-metal host without Docker (the release assets are statically linked Linux binaries):
+
+1. Download the latest release for your architecture (`amd64`/`arm64`) from [GitHub Releases](https://github.com/dragosmiron/ting-server/releases), install it, and create the config directory:
+
+   ```bash
+   install -m 0755 ting-server-linux-amd64 /usr/local/bin/ting-server
+   mkdir -p /etc/ting-server
+   ```
+
+2. Put your Firebase `service-account.json` in `/etc/ting-server/`, and create `/etc/ting-server/ting-config.json` (same schema as the Docker quick start above, including the required `default_topic` and `topics` allowlist). Lock both files down:
+
+   ```bash
+   chmod 600 /etc/ting-server/service-account.json /etc/ting-server/ting-config.json
+   ```
+
+3. Create the environment file `/etc/ting-server/ting-server.env`:
+
+   ```ini
+   TING_CONFIG=/etc/ting-server/ting-config.json
+   FIREBASE_CREDENTIALS_FILE=/etc/ting-server/service-account.json
+   PORT=8080
+   ```
+
+4. Create `/etc/systemd/system/ting-server.service`:
+
+   ```ini
+   [Unit]
+   Description=Ting HTTP-to-FCM Relay
+   After=network-online.target
+   Wants=network-online.target
+   ConditionPathExists=/etc/ting-server/service-account.json
+
+   [Service]
+   Type=simple
+   EnvironmentFile=/etc/ting-server/ting-server.env
+   ExecStart=/usr/local/bin/ting-server
+   Restart=on-failure
+   RestartSec=5
+
+   [Install]
+   WantedBy=multi-user.target
+   ```
+
+5. Enable and start:
+
+   ```bash
+   systemctl daemon-reload
+   systemctl enable --now ting-server
+   systemctl status ting-server
+   curl http://localhost:8080/healthz
+   ```
+
+   Logs go to journald: `journalctl -u ting-server -f`.
+
+6. **Upgrade:** download the new binary, replace `/usr/local/bin/ting-server`, and `systemctl restart ting-server`. Keep a backup of the old binary and `/etc/ting-server/` until the new version is verified.
+
+> Troubleshooting: if every send returns `502` and the journal shows `dial tcp: lookup oauth2.googleapis.com ... network is unreachable`, the host has no working route/DNS to the internet — fix its networking/DHCP first; the service itself is fine.
+
 ## Configuration
 
 | Variable | Required | Default | Description |
 | --- | --- | --- | --- |
-| `TING_CONFIG` | Yes | — | Path to the mounted JSON file holding the Source registry and Tokens (see below). |
+| `TING_CONFIG` | Yes | — | Path to the mounted JSON file holding the Topic policy, Source registry and Tokens (see below). |
 | `FIREBASE_CREDENTIALS_FILE` | Yes | — | Path to your Firebase Service Account JSON file. |
-| `FCM_TOPIC` | No | `alerts` | Default FCM `Topic` to publish Alerts to. |
 | `PORT` | No | `8080` | HTTP listen port. |
 
-`TING_SECRET` is removed and has no compatibility fallback.
+`TING_SECRET` is removed and has no compatibility fallback. `FCM_TOPIC` is no longer read: a leftover value is ignored without a startup error, and the default Topic plus the allowed-topic list live in `TING_CONFIG` as `default_topic` and `topics`.
 
 ### `TING_CONFIG` schema
 
+- **`default_topic`** (required): the FCM Topic used when a push route names no destination. Must match `[a-zA-Z0-9-_.~%]{1,900}` and be one of the `topics` entries.
+- **`topics`** (required): a non-empty array of the FCM Topic names the server may publish to; it must include `default_topic`. Each entry matches the Topic charset and is unique. Any requested destination outside this allowlist is rejected with `403 topic not allowed` before contacting FCM.
 - **`sources`**: array of `{ "name": "…" }`. Names match `[A-Za-z0-9_./-]{1,64}`, case-sensitive and unique. A Source may exist before any Token links to it.
 - **`tokens`**: array of `{ "label", "token", "sources" }`. `label` matches `[A-Za-z0-9_.-]{1,64}` and may repeat (two Tokens with the same label are handy during a rotation overlap); `token` is any non-empty secret string and must be unique; `sources` names one or more registered Sources; repeated names are ignored. Tokens and Sources are many-to-many.
 - Unknown JSON fields are ignored.
 
-Startup refuses to run when the file is missing or unreadable, the JSON is invalid, the Token list is empty, a Source name or Token Label is invalid, a Source is duplicated, a Token secret is missing or duplicated, or a Token links no Sources or links an unknown Source.
+Startup refuses to run when the file is missing or unreadable, the JSON is invalid, `default_topic` is missing or invalid, `topics` is missing or empty, a Topic entry is invalid or duplicated, `default_topic` is not one of the `topics` entries, the Token list is empty, a Source name or Token Label is invalid, a Source is duplicated, a Token secret is missing or duplicated, or a Token links no Sources or links an unknown Source.
 
 ### Token lifecycle
 
@@ -81,14 +144,15 @@ Authenticated via `Authorization: Bearer <token>` or `?token=<token>` using any 
 - `source`: required unless the Token links exactly one Source, which is then used. Precedence: `?source=` overrides `X-Source`, which overrides the body `source`. Header and body values are percent-decoded once (`gatus%2Fapi` → `gatus/api`). Missing or malformed → `400`; unregistered or not linked to the presenting Token → `403`.
 - `priority`: `low`, `normal` (default if omitted), `high`, or `urgent`. Selects the Android `NotificationChannel` in `ting-app` (FCM transport priority is always `"high"` so Android wakes reliably in Doze mode).
 - `url`: Optional link shown in `ting-app`'s Detail screen.
+- `topic`: optional FCM destination override from the JSON body `topic` or the `?topic=` query parameter (query wins over the body). It must be a valid Topic name and be present in the configured `topics` allowlist: malformed encoding/charset → `400 invalid topic`; valid but not allowlisted → `403 topic not allowed`; omitted → `default_topic`.
 - **4 KB FCM limit:** Oversized `body` values are UTF-8 safely truncated with `…` so the serialized `data` map (including the Token's `label`) fits within 4,096 bytes.
-- Status codes: `200` sent; `400` invalid JSON/priority/topic, missing/malformed Source, or bad `%`-encoding; `401` missing/unknown/revoked Token; `403` unregistered or unlinked Source; `502` upstream FCM failure.
+- Status codes: `200` sent; `400` invalid JSON/priority/topic, missing/malformed Source, or bad `%`-encoding; `401` missing/unknown/revoked Token; `403` unregistered/unlinked Source or Topic not in the allowlist; `502` upstream FCM failure.
 
 ### `POST /gotify/message`
-Gotify-compatible route. Authenticates via `X-Gotify-Key`, `Authorization: Bearer`, or `?token=`. The Source comes from `?source=` or `X-Source`, falling back to the Token's only linked Source — Gotify clients cannot set a Source, so a single-Source Token works unchanged, while a multi-Source Token must name one (there is no implicit `gotify` Source).
+Gotify-compatible route. Authenticates via `X-Gotify-Key`, `Authorization: Bearer`, or `?token=`. The Source comes from `?source=` or `X-Source`, falling back to the Token's only linked Source — Gotify clients cannot set a Source, so a single-Source Token works unchanged, while a multi-Source Token must name one (there is no implicit `gotify` Source). The destination Topic comes from `?topic=` or the `X-Topic` header (query wins over the header), falling back to `default_topic`; it must be in the `topics` allowlist or the request is rejected with `403 topic not allowed` (`400 invalid topic` for malformed encoding).
 
 ### `POST`/`PUT /ntfy` and `POST`/`PUT /ntfy/{topic}`
-ntfy-compatible route. Authenticates via `Authorization: Bearer`, `?auth=`, or `?token=`. Accepts official ntfy JSON (`Content-Type: application/json`: `topic`, `title`, `message`, `priority`, `click`, `attach`; unknown fields ignored) or a raw text body with `Title`, `Priority`, `Click`, `Attach` (or `X-`-prefixed) headers, decoding RFC 2047-encoded header values. ntfy priorities map `1`/`2`/`min`/`low` → `low`, `3`/`default` (or omitted) → `normal`, `4`/`high` → `high`, and `5`/`urgent`/`max` → `urgent`. The FCM Topic comes from `{topic}`, otherwise JSON `topic`, otherwise `FCM_TOPIC`. The Source comes from `?source=` or `X-Source`, falling back to the Token's only linked Source (there is no implicit `ntfy` Source). Returns `200 OK` with minimal ntfy-shaped JSON (`id`, `event`).
+ntfy-compatible route. Authenticates via `Authorization: Bearer`, `?auth=`, or `?token=`. Accepts official ntfy JSON (`Content-Type: application/json`: `topic`, `title`, `message`, `priority`, `click`, `attach`; unknown fields ignored) or a raw text body with `Title`, `Priority`, `Click`, `Attach` (or `X-`-prefixed) headers, decoding RFC 2047-encoded header values. ntfy priorities map `1`/`2`/`min`/`low` → `low`, `3`/`default` (or omitted) → `normal`, `4`/`high` → `high`, and `5`/`urgent`/`max` → `urgent`. The FCM Topic comes from `{topic}`, otherwise JSON `topic`, otherwise `default_topic`; it must be in the configured `topics` allowlist or the request returns `403 topic not allowed` (`400 invalid topic` for a malformed name). The Source comes from `?source=` or `X-Source`, falling back to the Token's only linked Source (there is no implicit `ntfy` Source). Returns `200 OK` with minimal ntfy-shaped JSON (`id`, `event`).
 
 ## Caller Examples
 

@@ -22,6 +22,7 @@ type Token struct {
 
 type Config struct {
 	Topic  string
+	Topics []string
 	Port   string
 	Tokens []Token
 }
@@ -65,18 +66,23 @@ type authToken struct {
 }
 
 type handler struct {
-	sender FCMSender
-	topic  string
-	tokens []authToken
+	sender        FCMSender
+	topic         string
+	allowedTopics map[string]bool
+	tokens        []authToken
 }
 
 func NewHandler(cfg Config, sender FCMSender) http.Handler {
-	topic := cfg.Topic
-	if topic == "" {
-		topic = "alerts"
+	allowedTopics := make(map[string]bool, len(cfg.Topics))
+	for _, t := range cfg.Topics {
+		allowedTopics[t] = true
 	}
 
-	h := &handler{sender: sender, topic: topic}
+	h := &handler{
+		sender:        sender,
+		topic:         cfg.Topic,
+		allowedTopics: allowedTopics,
+	}
 	for _, t := range cfg.Tokens {
 		h.tokens = append(h.tokens, authToken{
 			label:   t.Label,
@@ -113,7 +119,12 @@ func (h *handler) notify(w http.ResponseWriter, r *http.Request) {
 	}
 
 	requestedTopic := alert.Topic
-	if qTopic := r.URL.Query().Get("topic"); qTopic != "" {
+	qTopic, qErr := queryParam(r, "topic")
+	if qErr != nil {
+		http.Error(w, "invalid topic", http.StatusBadRequest)
+		return
+	}
+	if qTopic != "" {
 		requestedTopic = qTopic
 	}
 
@@ -123,7 +134,7 @@ func (h *handler) notify(w http.ResponseWriter, r *http.Request) {
 	}
 	alert.Source = source
 
-	if status, msg := dispatchAlert(r.Context(), h.sender, h.topic, requestedTopic, *alert, tok.label); status != 0 {
+	if status, msg := h.dispatchAlert(r.Context(), requestedTopic, *alert, tok.label); status != 0 {
 		http.Error(w, msg, status)
 		return
 	}
@@ -164,7 +175,23 @@ func (h *handler) gotifyMessage(w http.ResponseWriter, r *http.Request) {
 		alert.Image = req.Extras.Notification.BigImageURL
 	}
 
-	if status, msg := dispatchAlert(r.Context(), h.sender, h.topic, "", alert, tok.label); status != 0 {
+	topic, topicErr := queryParam(r, "topic")
+	if topicErr != nil {
+		http.Error(w, "invalid topic", http.StatusBadRequest)
+		return
+	}
+	if topic == "" {
+		if headerTopic := r.Header.Get("X-Topic"); headerTopic != "" {
+			decoded, err := url.PathUnescape(headerTopic)
+			if err != nil {
+				http.Error(w, "invalid topic", http.StatusBadRequest)
+				return
+			}
+			topic = decoded
+		}
+	}
+
+	if status, msg := h.dispatchAlert(r.Context(), topic, alert, tok.label); status != 0 {
 		http.Error(w, msg, status)
 		return
 	}
@@ -248,7 +275,7 @@ func (h *handler) ntfy(w http.ResponseWriter, r *http.Request) {
 		requestedTopic = req.Topic
 	}
 
-	if status, msg := dispatchAlert(r.Context(), h.sender, h.topic, requestedTopic, alert, tok.label); status != 0 {
+	if status, msg := h.dispatchAlert(r.Context(), requestedTopic, alert, tok.label); status != 0 {
 		http.Error(w, msg, status)
 		return
 	}
@@ -364,12 +391,15 @@ func mapGotifyPriority(p *int) string {
 	}
 }
 
-func dispatchAlert(ctx context.Context, sender FCMSender, defaultTopic, topic string, alert Alert, label string) (int, string) {
+func (h *handler) dispatchAlert(ctx context.Context, topic string, alert Alert, label string) (int, string) {
 	if topic == "" {
-		topic = defaultTopic
+		topic = h.topic
 	}
 	if !validTopicRe.MatchString(topic) {
 		return http.StatusBadRequest, "invalid topic"
+	}
+	if !h.allowedTopics[topic] {
+		return http.StatusForbidden, "topic not allowed"
 	}
 
 	if alert.Priority == "" {
@@ -407,7 +437,7 @@ func dispatchAlert(ctx context.Context, sender FCMSender, defaultTopic, topic st
 		Data:    data,
 		Android: AndroidConfig{Priority: "high"},
 	}
-	if err := sender.Send(ctx, msg); err != nil {
+	if err := h.sender.Send(ctx, msg); err != nil {
 		log.Printf("send alert failed (label=%s): %v", label, err)
 		return http.StatusBadGateway, "failed to send alert"
 	}
@@ -449,8 +479,8 @@ func presentedToken(r *http.Request, acceptGotifyKey, acceptNtfyAuth bool) strin
 
 // requestSource resolves the request Source for tok or writes the HTTP error.
 func (h *handler) requestSource(w http.ResponseWriter, r *http.Request, tok *authToken, bodySource string) (string, bool) {
-	querySource, queryOK := decodedQuerySource(r)
-	if !queryOK {
+	querySource, err := queryParam(r, "source")
+	if err != nil {
 		http.Error(w, "invalid source", http.StatusBadRequest)
 		return "", false
 	}
@@ -462,14 +492,30 @@ func (h *handler) requestSource(w http.ResponseWriter, r *http.Request, tok *aut
 	return source, true
 }
 
-// decodedQuerySource reads ?source=. url.Values would silently drop a malformed
-// escape, so parse the raw query explicitly and report bad percent-encoding.
-func decodedQuerySource(r *http.Request) (string, bool) {
-	values, err := url.ParseQuery(r.URL.RawQuery)
-	if err != nil {
-		return "", false
+// queryParam decodes the first occurrence of name in the raw query. It parses
+// pair-by-pair instead of url.ParseQuery on the whole string so a malformed
+// percent-escape in one parameter is reported for that parameter rather than
+// failing every parameter or being silently dropped by r.URL.Query().
+func queryParam(r *http.Request, name string) (string, error) {
+	for _, pair := range strings.Split(r.URL.RawQuery, "&") {
+		if pair == "" {
+			continue
+		}
+		rawKey, rawValue, hasValue := strings.Cut(pair, "=")
+		key, keyErr := url.QueryUnescape(rawKey)
+		if keyErr != nil || key != name {
+			continue
+		}
+		if !hasValue {
+			return "", nil
+		}
+		value, err := url.QueryUnescape(rawValue)
+		if err != nil {
+			return "", err
+		}
+		return value, nil
 	}
-	return values.Get("source"), true
+	return "", nil
 }
 
 // resolveSource picks the request's Source, preferring the already-decoded query value over

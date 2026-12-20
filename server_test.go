@@ -30,7 +30,8 @@ func (f *fakeFCMSender) Send(_ context.Context, msg FCMMessage) error {
 // testConfig has a multi-source token and a single-source token.
 func testConfig() Config {
 	return Config{
-		Topic: "alerts",
+		Topic:  "alerts",
+		Topics: []string{"alerts", "test", "homelab", "homelab-alerts", "backups", "proxmox", "proxmox-01_prod.eu~%20"},
 		Tokens: []Token{
 			{Label: "neo2", Token: "tok-neo2", Sources: []string{"gatus/api", "gatus/db"}},
 			{Label: "backup", Token: "tok-backup", Sources: []string{"cron"}},
@@ -205,7 +206,7 @@ func TestNotify_AcceptsBearerAndQueryTokenAndSendsDataOnlyHighPriority(t *testin
 }
 
 func TestNotify_AcceptsArbitraryTokenStrings(t *testing.T) {
-	cfg := Config{Topic: "alerts", Tokens: []Token{
+	cfg := Config{Topic: "alerts", Topics: []string{"alerts"}, Tokens: []Token{
 		{Label: "odd.one", Token: "any chars: with spaces & ünïcode!", Sources: []string{"gatus/api"}},
 	}}
 	sender := &fakeFCMSender{}
@@ -455,7 +456,7 @@ func TestNotify_TruncatesOversizedBodyUTF8SafelyWithin4096Bytes(t *testing.T) {
 }
 
 func TestNotify_LabelCountsToward4096ByteBudget(t *testing.T) {
-	cfg := Config{Topic: "alerts", Tokens: []Token{
+	cfg := Config{Topic: "alerts", Topics: []string{"alerts"}, Tokens: []Token{
 		{Label: strings.Repeat("L", 64), Token: "tok", Sources: []string{"gatus/api"}},
 	}}
 	sender := &fakeFCMSender{}
@@ -482,7 +483,7 @@ func TestNotify_LabelCountsToward4096ByteBudget(t *testing.T) {
 }
 
 func TestNotify_RotationOverlapWithDuplicateLabels(t *testing.T) {
-	cfg := Config{Topic: "alerts", Tokens: []Token{
+	cfg := Config{Topic: "alerts", Topics: []string{"alerts"}, Tokens: []Token{
 		{Label: "neo2", Token: "old-secret", Sources: []string{"gatus/api"}},
 		{Label: "neo2", Token: "new-secret", Sources: []string{"gatus/api"}},
 	}}
@@ -1520,6 +1521,8 @@ func configEnv(configPath, creds string) func(string) string {
 }
 
 const validConfigJSON = `{
+  "default_topic": "alerts",
+  "topics": ["alerts", "test"],
   "sources": [{"name": "gatus/api"}, {"name": "gatus/db"}, {"name": "cron"}],
   "tokens": [
     {"label": "neo2", "token": "tok-neo2", "sources": ["gatus/api", "gatus/db"]},
@@ -1536,6 +1539,9 @@ func TestLoadConfig_ReadsConfigFileAndAppliesDefaults(t *testing.T) {
 	if cfg.Topic != "alerts" || cfg.Port != "8080" || creds != "/tmp/sa.json" {
 		t.Fatalf("unexpected config: %+v creds=%q", cfg, creds)
 	}
+	if got := strings.Join(cfg.Topics, ","); got != "alerts,test" {
+		t.Errorf("expected allowlist [alerts test], got %v", cfg.Topics)
+	}
 	if len(cfg.Tokens) != 2 {
 		t.Fatalf("expected 2 tokens, got %d", len(cfg.Tokens))
 	}
@@ -1544,6 +1550,7 @@ func TestLoadConfig_ReadsConfigFileAndAppliesDefaults(t *testing.T) {
 		t.Errorf("unexpected first token: %+v", cfg.Tokens[0])
 	}
 
+	// A leftover FCM_TOPIC env var is ignored: topic policy comes from JSON only.
 	env := configEnv(path, "/tmp/sa.json")
 	cfg, _, err = loadConfig(func(k string) string {
 		switch k {
@@ -1558,8 +1565,11 @@ func TestLoadConfig_ReadsConfigFileAndAppliesDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if cfg.Topic != "homelab" || cfg.Port != "9000" {
-		t.Errorf("expected env topic/port overrides, got topic=%q port=%q", cfg.Topic, cfg.Port)
+	if cfg.Topic != "alerts" {
+		t.Errorf("expected leftover FCM_TOPIC to be ignored and JSON default_topic used, got topic=%q", cfg.Topic)
+	}
+	if cfg.Port != "9000" {
+		t.Errorf("expected PORT env override, got port=%q", cfg.Port)
 	}
 }
 
@@ -1584,6 +1594,8 @@ func TestLoadConfig_RequiresEnvVars(t *testing.T) {
 func TestLoadConfig_AllowsUnknownFieldsUnlinkedSourcesAndDuplicateLabels(t *testing.T) {
 	path := writeConfigFile(t, `{
   "version": 99,
+  "default_topic": "alerts",
+  "topics": ["alerts"],
   "sources": [{"name": "gatus/api", "icon": "x"}, {"name": "spare"}],
   "tokens": [
     {"label": "neo2", "token": "a", "sources": ["gatus/api"], "note": "rotating"},
@@ -1620,7 +1632,14 @@ func TestLoadConfig_RejectsInvalidConfigs(t *testing.T) {
 		{name: "over-long label", content: `{"sources":[{"name":"a"}],"tokens":[{"label":"` + strings.Repeat("l", 65) + `","token":"t","sources":["a"]}]}`, want: "label"},
 		{name: "missing token value", content: `{"sources":[{"name":"a"}],"tokens":[{"label":"l","sources":["a"]}]}`, want: "token"},
 		{name: "empty token value", content: `{"sources":[{"name":"a"}],"tokens":[{"label":"l","token":"","sources":["a"]}]}`, want: "token"},
-		{name: "duplicate token value", content: `{"sources":[{"name":"a"}],"tokens":[{"label":"l1","token":"same","sources":["a"]},{"label":"l2","token":"same","sources":["a"]}]}`, want: "duplicate"},
+		{name: "duplicate token value", content: `{"sources":[{"name":"a"}],"tokens":[{"label":"l1","token":"same","sources":["a"]},{ "label":"l2","token":"same","sources":["a"]}]}`, want: "duplicate"},
+		{name: "missing default_topic", content: `{"topics":["alerts"],"sources":[{"name":"a"}],"tokens":[{"label":"a","token":"t","sources":["a"]}]}`, want: "default_topic"},
+		{name: "invalid default_topic charset", content: `{"default_topic":"bad/topic","topics":["alerts"],"sources":[{"name":"a"}],"tokens":[{"label":"a","token":"t","sources":["a"]}]}`, want: "default_topic"},
+		{name: "missing topics array", content: `{"default_topic":"alerts","sources":[{"name":"a"}],"tokens":[{"label":"a","token":"t","sources":["a"]}]}`, want: "topics"},
+		{name: "empty topics array", content: `{"default_topic":"alerts","topics":[],"sources":[{"name":"a"}],"tokens":[{"label":"a","token":"t","sources":["a"]}]}`, want: "topics"},
+		{name: "invalid topic entry", content: `{"default_topic":"alerts","topics":["alerts","bad/topic"],"sources":[{"name":"a"}],"tokens":[{"label":"a","token":"t","sources":["a"]}]}`, want: "invalid topic"},
+		{name: "duplicate topic entry", content: `{"default_topic":"alerts","topics":["alerts","alerts"],"sources":[{"name":"a"}],"tokens":[{"label":"a","token":"t","sources":["a"]}]}`, want: "duplicate topic"},
+		{name: "default_topic not in topics", content: `{"default_topic":"test","topics":["alerts"],"sources":[{"name":"a"}],"tokens":[{"label":"a","token":"t","sources":["a"]}]}`, want: "allowlist"},
 	}
 
 	for _, tc := range cases {
@@ -1650,4 +1669,177 @@ func TestLoadConfig_RejectsInvalidConfigs(t *testing.T) {
 			t.Fatalf("expected error for unreadable config file, got nil")
 		}
 	})
+}
+
+func TestTopicAllowlist_RejectsNonAllowedDestinations(t *testing.T) {
+	cases := []struct {
+		name    string
+		method  string
+		target  string
+		body    string
+		headers map[string]string
+	}{
+		{
+			name:    "ntfy path topic",
+			method:  http.MethodPost,
+			target:  "/ntfy/secret-stream",
+			body:    "hi",
+			headers: map[string]string{"Authorization": "Bearer tok-backup"},
+		},
+		{
+			name:    "notify query topic",
+			method:  http.MethodPost,
+			target:  "/notify?topic=secret-stream",
+			body:    `{"title":"Hi","source":"gatus/api"}`,
+			headers: map[string]string{"Authorization": "Bearer tok-neo2"},
+		},
+		{
+			name:    "notify body topic",
+			method:  http.MethodPost,
+			target:  "/notify",
+			body:    `{"title":"Hi","source":"gatus/api","topic":"secret-stream"}`,
+			headers: map[string]string{"Authorization": "Bearer tok-neo2"},
+		},
+		{
+			name:    "gotify query topic",
+			method:  http.MethodPost,
+			target:  "/gotify/message?topic=secret-stream",
+			body:    `{"title":"T","message":"m"}`,
+			headers: map[string]string{"X-Gotify-Key": "tok-backup"},
+		},
+		{
+			name:    "gotify header topic",
+			method:  http.MethodPost,
+			target:  "/gotify/message",
+			body:    `{"title":"T","message":"m"}`,
+			headers: map[string]string{"X-Gotify-Key": "tok-backup", "X-Topic": "secret-stream"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			sender := &fakeFCMSender{}
+			h := NewHandler(testConfig(), sender)
+
+			rec := request(h, tc.method, tc.target, tc.body, tc.headers)
+
+			requireStatus(t, rec, http.StatusForbidden)
+			if !strings.Contains(rec.Body.String(), "topic not allowed") {
+				t.Errorf("expected body to contain 'topic not allowed', got %q", rec.Body.String())
+			}
+			requireMessages(t, sender, 0)
+		})
+	}
+}
+
+func TestTopicAllowlist_AllowsListedDestinationsAndRecordsTopic(t *testing.T) {
+	cases := []struct {
+		name    string
+		method  string
+		target  string
+		body    string
+		headers map[string]string
+		want    string
+	}{
+		{
+			name:    "ntfy path",
+			method:  http.MethodPost,
+			target:  "/ntfy/test",
+			body:    "hi",
+			headers: map[string]string{"Authorization": "Bearer tok-backup"},
+			want:    "test",
+		},
+		{
+			name:    "notify query wins over body",
+			method:  http.MethodPost,
+			target:  "/notify?topic=backups",
+			body:    `{"title":"Hi","source":"gatus/api","topic":"proxmox"}`,
+			headers: map[string]string{"Authorization": "Bearer tok-neo2"},
+			want:    "backups",
+		},
+		{
+			name:    "gotify query",
+			method:  http.MethodPost,
+			target:  "/gotify/message?topic=test",
+			body:    `{"title":"T","message":"m"}`,
+			headers: map[string]string{"X-Gotify-Key": "tok-backup"},
+			want:    "test",
+		},
+		{
+			name:    "gotify header",
+			method:  http.MethodPost,
+			target:  "/gotify/message",
+			body:    `{"title":"T","message":"m"}`,
+			headers: map[string]string{"X-Gotify-Key": "tok-backup", "X-Topic": "alerts"},
+			want:    "alerts",
+		},
+		{
+			name:    "gotify query wins over header",
+			method:  http.MethodPost,
+			target:  "/gotify/message?topic=test",
+			body:    `{"title":"T","message":"m"}`,
+			headers: map[string]string{"X-Gotify-Key": "tok-backup", "X-Topic": "alerts"},
+			want:    "test",
+		},
+		{
+			name:    "default fallback when no override",
+			method:  http.MethodPost,
+			target:  "/gotify/message",
+			body:    `{"title":"T","message":"m"}`,
+			headers: map[string]string{"X-Gotify-Key": "tok-backup"},
+			want:    "alerts",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			sender := &fakeFCMSender{}
+			h := NewHandler(testConfig(), sender)
+
+			rec := request(h, tc.method, tc.target, tc.body, tc.headers)
+
+			requireStatus(t, rec, http.StatusOK)
+			msgs := requireMessages(t, sender, 1)
+			if got := msgs[0].Topic; got != tc.want {
+				t.Errorf("expected resolved FCM topic %q, got %q", tc.want, got)
+			}
+		})
+	}
+}
+
+func TestTopicQuery_MalformedPercentEncodingReturns400(t *testing.T) {
+	cases := []struct {
+		name    string
+		target  string
+		body    string
+		headers map[string]string
+	}{
+		{
+			name:    "notify query topic",
+			target:  "/notify?topic=%ZZ",
+			body:    `{"title":"Hi","source":"gatus/api"}`,
+			headers: map[string]string{"Authorization": "Bearer tok-neo2"},
+		},
+		{
+			name:    "gotify query topic",
+			target:  "/gotify/message?topic=%ZZ",
+			body:    `{"title":"T","message":"m"}`,
+			headers: map[string]string{"X-Gotify-Key": "tok-backup"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			sender := &fakeFCMSender{}
+			h := NewHandler(testConfig(), sender)
+
+			rec := request(h, http.MethodPost, tc.target, tc.body, tc.headers)
+
+			requireStatus(t, rec, http.StatusBadRequest)
+			if !strings.Contains(rec.Body.String(), "invalid topic") {
+				t.Errorf("expected body to contain 'invalid topic', got %q", rec.Body.String())
+			}
+			requireMessages(t, sender, 0)
+		})
+	}
 }
