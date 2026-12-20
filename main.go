@@ -116,10 +116,11 @@ func loadConfig(getenv func(string) string) (Config, string, error) {
 		port = "8080"
 	}
 	return Config{
-		Topic:  defaultTopic,
-		Topics: parsed.Topics,
-		Port:   port,
-		Tokens: tokens,
+		Topic:         defaultTopic,
+		Topics:        parsed.Topics,
+		Port:          port,
+		Tokens:        tokens,
+		allowedTopics: allowedTopics,
 	}, credsFile, nil
 }
 

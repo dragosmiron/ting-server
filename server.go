@@ -25,6 +25,8 @@ type Config struct {
 	Topics []string
 	Port   string
 	Tokens []Token
+
+	allowedTopics map[string]bool // set by loadConfig; NewHandler reuses it
 }
 
 type AndroidConfig struct {
@@ -73,9 +75,12 @@ type handler struct {
 }
 
 func NewHandler(cfg Config, sender FCMSender) http.Handler {
-	allowedTopics := make(map[string]bool, len(cfg.Topics))
-	for _, t := range cfg.Topics {
-		allowedTopics[t] = true
+	allowedTopics := cfg.allowedTopics
+	if allowedTopics == nil {
+		allowedTopics = make(map[string]bool, len(cfg.Topics))
+		for _, t := range cfg.Topics {
+			allowedTopics[t] = true
+		}
 	}
 
 	h := &handler{
@@ -496,6 +501,10 @@ func (h *handler) requestSource(w http.ResponseWriter, r *http.Request, tok *aut
 // pair-by-pair instead of url.ParseQuery on the whole string so a malformed
 // percent-escape in one parameter is reported for that parameter rather than
 // failing every parameter or being silently dropped by r.URL.Query().
+//
+// Query and header values are percent-decoded; JSON body and config topic
+// names are literal, matching how Source is resolved. A topic whose name
+// contains a literal %XX therefore needs %25-doubling in a query or header.
 func queryParam(r *http.Request, name string) (string, error) {
 	for _, pair := range strings.Split(r.URL.RawQuery, "&") {
 		if pair == "" {
