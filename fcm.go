@@ -99,7 +99,7 @@ func (s *HTTPFCMSender) Send(ctx context.Context, msg FCMMessage) error {
 		return fmt.Errorf("marshal fcm message: %w", err)
 	}
 
-	for attempt := range 2 {
+	for attempt := 0; ; attempt++ {
 		token, err := s.getToken(ctx)
 		if err != nil {
 			return fmt.Errorf("oauth2 token: %w", err)
@@ -120,7 +120,6 @@ func (s *HTTPFCMSender) Send(ctx context.Context, msg FCMMessage) error {
 		}
 		return nil
 	}
-	return nil
 }
 
 func (s *HTTPFCMSender) postFCM(ctx context.Context, token string, payload []byte) (int, []byte, error) {

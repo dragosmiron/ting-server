@@ -152,6 +152,8 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
+	go runHeartbeat(ctx, sender, cfg.Topic, serverIDFromEnv(os.Getenv), heartbeatInterval)
+
 	go func() {
 		log.Printf("ting-server listening on :%s (default_topic=%s topics=[%s])", cfg.Port, cfg.Topic, strings.Join(cfg.Topics, ", "))
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -164,5 +166,56 @@ func main() {
 	defer cancel()
 	if err := srv.Shutdown(shutdownCtx); err != nil {
 		fmt.Fprintf(os.Stderr, "shutdown error: %v\n", err)
+	}
+}
+
+const (
+	heartbeatInterval = 12 * time.Hour
+	heartbeatSource   = "ting-server/heartbeat"
+	defaultServerID   = "ting-server"
+)
+
+func serverIDFromEnv(getenv func(string) string) string {
+	if id := strings.TrimSpace(getenv("TING_SERVER_ID")); id != "" {
+		return id
+	}
+	return defaultServerID
+}
+
+func runHeartbeat(ctx context.Context, sender FCMSender, topic, serverID string, interval time.Duration) {
+	send := func() {
+		msg := FCMMessage{
+			Topic: topic,
+			Data: map[string]string{
+				"title":     "Heartbeat",
+				"body":      "Ting server heartbeat",
+				"priority":  "info",
+				"source":    heartbeatSource,
+				"server_id": serverID,
+				"url":       "",
+				"heartbeat": "true",
+			},
+			Android: AndroidConfig{Priority: "normal"},
+		}
+		if err := sender.Send(ctx, msg); err != nil && !errors.Is(err, context.Canceled) {
+			log.Printf("send heartbeat failed (server_id=%s): %v", serverID, err)
+		}
+	}
+
+	if ctx.Err() != nil {
+		return
+	}
+	send()
+
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			send()
+		}
 	}
 }

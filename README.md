@@ -10,7 +10,7 @@ Pair with [ting-app](https://github.com/dragosmiron/ting-app) on Android under a
 
 1. Homelab tools `POST /notify` with their own Token and a JSON Alert payload whose `source` is a registered Source linked to that Token.
 2. `ting-server` signs RS256 OAuth2 JWTs using your Firebase Service Account JSON and caches the access token.
-3. `ting-server` publishes a `data`-only FCM HTTP v1 message with `android.priority: "high"` to the resolved FCM Topic — the request's `topic` override when it is in the configured `topics` allowlist, otherwise `default_topic` — stamped with the Token's `label`.
+3. `ting-server` publishes a `data`-only FCM HTTP v1 message with `android.priority: "high"` (or `"normal"` for silent `info` Alerts) to the resolved FCM Topic — the request's `topic` override when it is in the configured `topics` allowlist, otherwise `default_topic` — stamped with the Token's `label`.
 
 ## Quick Start (Docker Compose)
 
@@ -142,7 +142,7 @@ Authenticated via `Authorization: Bearer <token>` or `?token=<token>` using any 
 ```
 
 - `source`: required unless the Token links exactly one Source, which is then used. Precedence: `?source=` overrides `X-Source`, which overrides the body `source`. Header and body values are percent-decoded once (`gatus%2Fapi` → `gatus/api`). Missing or malformed → `400`; unregistered or not linked to the presenting Token → `403`.
-- `priority`: `info`, `low`, `normal` (default if omitted), `high`, or `urgent`. Selects the Android `NotificationChannel` in `ting-app` (`info` is stored but never posted to the shade; FCM transport priority is always `"high"` so Android wakes reliably in Doze mode).
+- `priority`: `info`, `low`, `normal` (default if omitted), `high`, or `urgent`. Selects the Android `NotificationChannel` in `ting-app` (`info` is stored but never posted to the shade and uses FCM transport priority `"normal"`; `low`, `normal`, `high`, and `urgent` use `"high"` so Android wakes reliably in Doze mode).
 - `url`: Optional link shown in `ting-app`'s Detail screen.
 - `image`: Optional preview image URL. Must use `https://` (`ting-app` blocks cleartext `http://` traffic, so serve LAN snapshots behind a reverse proxy, Cloudflare Tunnel, or Tailscale HTTPS).
 - `topic`: optional FCM destination override from the JSON body `topic` or the `?topic=` query parameter (query wins over the body). It must be a valid Topic name and be present in the configured `topics` allowlist: malformed encoding/charset → `400 invalid topic`; valid but not allowlisted → `403 topic not allowed`; omitted → `default_topic`.
@@ -182,6 +182,33 @@ alerting:
         "source": "gatus/api"
       }
 ```
+
+## Heartbeat & Watchdog
+
+`ting-server` automatically sends a silent heartbeat to `default_topic` every **12 hours** using `priority: "info"` and `android.priority: "normal"`. Because `info` messages do not display a notification, `normal` FCM priority avoids consuming Android's high-priority budget and prevents FCM deprioritization of real alerts.
+
+Each heartbeat payload carries a dedicated **`server_id`** field (configured via the optional `TING_SERVER_ID` environment variable, defaulting to `"ting-server"`) and omits `label`, keeping `label` strictly reserved for caller Token Labels:
+
+```json
+{
+  "title": "Heartbeat",
+  "body": "Ting server heartbeat",
+  "priority": "info",
+  "source": "ting-server/heartbeat",
+  "server_id": "neo2",
+  "url": "",
+  "heartbeat": "true"
+}
+```
+
+### Multiple servers
+
+When running multiple `ting-server` instances pointing at the same Firebase project/topics, set a distinct `TING_SERVER_ID` on each instance (for example, `neo2` and `nas`). `ting-app` tracks heartbeats **per `server_id`**, so one server staying online does not mask another server going down.
+
+- Incoming heartbeats are never stored in the Inbox or included in exports.
+- `ting-app` checks every known server every 6 hours via `WorkManager` (requiring network connectivity) and posts a local `IMPORTANCE_HIGH` warning on the **System Health** channel if any server has not reported for **36 hours** (with a 24-hour per-server cooldown).
+- Each server's current state appears in **Settings → Setup & Health Checklist**, with a **Forget** action to remove decommissioned servers.
+- **Note:** Force-stopping `ting-app` in Android Settings stops both push delivery and local watchdog checks until the app is reopened.
 
 ## Development
 

@@ -12,7 +12,10 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"time"
 )
+
+const dispatchTimeout = 15 * time.Second
 
 type Token struct {
 	Label   string   `json:"label"`
@@ -441,12 +444,18 @@ func (h *handler) dispatchAlert(ctx context.Context, topic string, alert Alert, 
 		return http.StatusBadRequest, "alert payload exceeds 4096 bytes"
 	}
 
+	fcmPriority := "high"
+	if alert.Priority == "info" {
+		fcmPriority = "normal"
+	}
 	msg := FCMMessage{
 		Topic:   topic,
 		Data:    data,
-		Android: AndroidConfig{Priority: "high"},
+		Android: AndroidConfig{Priority: fcmPriority},
 	}
-	if err := h.sender.Send(ctx, msg); err != nil {
+	sendCtx, cancel := context.WithTimeout(ctx, dispatchTimeout)
+	defer cancel()
+	if err := h.sender.Send(sendCtx, msg); err != nil {
 		log.Printf("send alert failed (label=%s): %v", label, err)
 		return http.StatusBadGateway, "failed to send alert"
 	}
