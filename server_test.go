@@ -10,7 +10,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 	"unicode/utf8"
 )
 
@@ -271,8 +273,12 @@ func TestNotify_CustomTopicAndExplicitPriorities(t *testing.T) {
 			if msg.Data["priority"] != prio {
 				t.Errorf("expected data priority %q, got %q", prio, msg.Data["priority"])
 			}
-			if msg.Android.Priority != "high" {
-				t.Errorf("expected android.priority 'high', got %q", msg.Android.Priority)
+			wantAndroidPriority := "high"
+			if prio == "info" {
+				wantAndroidPriority = "normal"
+			}
+			if msg.Android.Priority != wantAndroidPriority {
+				t.Errorf("expected android.priority %q, got %q", wantAndroidPriority, msg.Android.Priority)
 			}
 		})
 	}
@@ -1868,5 +1874,161 @@ func TestNotify_AcceptsCaseInsensitiveBearerScheme(t *testing.T) {
 			requireStatus(t, rec, http.StatusOK)
 			requireMessages(t, sender, 1)
 		})
+	}
+}
+
+type channelFCMSender struct {
+	ch chan FCMMessage
+}
+
+func (c *channelFCMSender) Send(_ context.Context, msg FCMMessage) error {
+	c.ch <- msg
+	return nil
+}
+
+func TestRunHeartbeat_SendsNormalPriorityInfoMessageAndStopsOnCancel(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	sender := &channelFCMSender{ch: make(chan FCMMessage, 4)}
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		runHeartbeat(ctx, sender, "alerts", "neo2", 5*time.Millisecond)
+	}()
+
+	var msg FCMMessage
+	select {
+	case msg = <-sender.ch:
+	case <-time.After(time.Second):
+		cancel()
+		t.Fatal("timed out waiting for heartbeat message")
+	}
+
+	cancel()
+	wg.Wait()
+
+	if msg.Topic != "alerts" {
+		t.Errorf("expected topic 'alerts', got %q", msg.Topic)
+	}
+	if msg.Android.Priority != "normal" {
+		t.Errorf("expected android.priority 'normal', got %q", msg.Android.Priority)
+	}
+	if _, hasLabel := msg.Data["label"]; hasLabel {
+		t.Errorf("expected heartbeat payload to omit 'label', got %q", msg.Data["label"])
+	}
+	requireData(t, msg.Data, map[string]string{
+		"title":     "Heartbeat",
+		"priority":  "info",
+		"source":    heartbeatSource,
+		"server_id": "neo2",
+		"heartbeat": "true",
+	})
+}
+
+func TestServerIDFromEnv(t *testing.T) {
+	if got := serverIDFromEnv(func(string) string { return "" }); got != defaultServerID {
+		t.Errorf("expected default %q, got %q", defaultServerID, got)
+	}
+	if got := serverIDFromEnv(func(string) string { return "  nas-01  " }); got != "nas-01" {
+		t.Errorf("expected 'nas-01', got %q", got)
+	}
+}
+
+func TestRunHeartbeat_SendsImmediatelyOnStartupAndSkipsWhenCanceled(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	sender := &channelFCMSender{ch: make(chan FCMMessage, 2)}
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		runHeartbeat(ctx, sender, "alerts", "neo2", 12*time.Hour)
+	}()
+
+	select {
+	case msg := <-sender.ch:
+		if msg.Data["heartbeat"] != "true" || msg.Android.Priority != "normal" {
+			t.Fatalf("unexpected startup heartbeat: %+v", msg)
+		}
+	case <-time.After(time.Second):
+		cancel()
+		t.Fatal("timed out waiting for immediate startup heartbeat")
+	}
+
+	cancel()
+	wg.Wait()
+
+	canceledCtx, cancelNow := context.WithCancel(context.Background())
+	cancelNow()
+	canceledSender := &channelFCMSender{ch: make(chan FCMMessage, 1)}
+	runHeartbeat(canceledCtx, canceledSender, "alerts", "neo2", 12*time.Hour)
+	select {
+	case msg := <-canceledSender.ch:
+		t.Fatalf("expected no heartbeat when context is already canceled, got %+v", msg)
+	default:
+	}
+}
+
+type blockingFCMSender struct {
+	deadlineSeen time.Time
+	hasDeadline  bool
+}
+
+func (b *blockingFCMSender) Send(ctx context.Context, _ FCMMessage) error {
+	b.deadlineSeen, b.hasDeadline = ctx.Deadline()
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func TestDispatchAlert_AppliesDeadlineWithinWriteTimeoutAndReturns502(t *testing.T) {
+	sender := &blockingFCMSender{}
+	h := &handler{
+		sender:        sender,
+		topic:         "alerts",
+		allowedTopics: map[string]bool{"alerts": true},
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+	status, _ := h.dispatchAlert(ctx, "alerts", Alert{Title: "Hi", Priority: "high"}, "neo2")
+	if status != http.StatusBadGateway {
+		t.Fatalf("expected 502, got %d", status)
+	}
+	if !sender.hasDeadline {
+		t.Fatal("expected dispatchAlert to pass a context with a deadline")
+	}
+	if remaining := time.Until(sender.deadlineSeen); remaining > dispatchTimeout {
+		t.Fatalf("expected deadline within %s, got %s", dispatchTimeout, remaining)
+	}
+
+	// Verify dispatchTimeout itself is strictly shorter than the HTTP server WriteTimeout (20s).
+	if dispatchTimeout >= 20*time.Second {
+		t.Fatalf("expected dispatchTimeout (%s) < 20s WriteTimeout", dispatchTimeout)
+	}
+
+	// Also verify parent without a deadline still receives dispatchTimeout.
+	noDeadlineSender := &blockingFCMSender{}
+	h2 := &handler{
+		sender:        noDeadlineSender,
+		topic:         "alerts",
+		allowedTopics: map[string]bool{"alerts": true},
+	}
+	pCtx, pCancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(25 * time.Millisecond)
+		pCancel()
+	}()
+	st2, _ := h2.dispatchAlert(pCtx, "alerts", Alert{Title: "Hi", Priority: "high"}, "neo2")
+	if st2 != http.StatusBadGateway {
+		t.Fatalf("expected 502 on canceled parent context, got %d", st2)
+	}
+	if !noDeadlineSender.hasDeadline {
+		t.Fatal("expected dispatchAlert to attach a deadline even when parent context has none")
+	}
+	if time.Since(start) > 2*time.Second {
+		t.Fatalf("expected prompt return on canceled context, took %s", time.Since(start))
 	}
 }
