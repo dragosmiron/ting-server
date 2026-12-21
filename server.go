@@ -16,15 +16,6 @@ import (
 
 const dispatchTimeout = 15 * time.Second
 
-type Config struct {
-	Topic  string
-	Topics []string
-	Port   string
-	Tokens []Token
-
-	allowedTopics map[string]bool // set by loadConfig; NewHandler reuses it
-}
-
 type AndroidConfig struct {
 	Priority string `json:"priority"`
 }
@@ -58,26 +49,12 @@ type handler struct {
 	tokens        []authToken
 }
 
-func NewHandler(cfg Config, sender FCMSender) http.Handler {
-	allowedTopics := cfg.allowedTopics
-	if allowedTopics == nil {
-		allowedTopics = make(map[string]bool, len(cfg.Topics))
-		for _, t := range cfg.Topics {
-			allowedTopics[t] = true
-		}
-	}
-
+func NewHandler(policy Policy, sender FCMSender) http.Handler {
 	h := &handler{
 		sender:        sender,
-		topic:         cfg.Topic,
-		allowedTopics: allowedTopics,
-	}
-	for _, t := range cfg.Tokens {
-		h.tokens = append(h.tokens, authToken{
-			label:   t.Label,
-			digest:  sha256.Sum256([]byte(t.Token)),
-			sources: t.Sources,
-		})
+		topic:         policy.DefaultTopic,
+		allowedTopics: policy.allowedTopics,
+		tokens:        policy.tokens,
 	}
 
 	mux := http.NewServeMux()

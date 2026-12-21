@@ -29,16 +29,34 @@ func (f *fakeFCMSender) Send(_ context.Context, msg FCMMessage) error {
 	return nil
 }
 
-// testConfig has a multi-source token and a single-source token.
-func testConfig() Config {
-	return Config{
-		Topic:  "alerts",
-		Topics: []string{"alerts", "test", "homelab", "homelab-alerts", "backups", "proxmox", "proxmox-01_prod.eu~%20"},
-		Tokens: []Token{
-			{Label: "neo2", Token: "tok-neo2", Sources: []string{"gatus/api", "gatus/db"}},
-			{Label: "backup", Token: "tok-backup", Sources: []string{"cron"}},
-		},
+// testPolicy has a multi-source token and a single-source token.
+func testPolicy() Policy {
+	return testPolicyWithTopic("alerts")
+}
+
+func testPolicyWithTopic(defaultTopic string) Policy {
+	p, err := parseConfig([]byte(`{
+		"default_topic": "` + defaultTopic + `",
+		"topics": ["alerts", "test", "homelab", "homelab-alerts", "backups", "proxmox", "proxmox-01_prod.eu~%20"],
+		"sources": [{"name": "gatus/api"}, {"name": "gatus/db"}, {"name": "cron"}],
+		"tokens": [
+			{"label": "neo2", "token": "tok-neo2", "sources": ["gatus/api", "gatus/db"]},
+			{"label": "backup", "token": "tok-backup", "sources": ["cron"]}
+		]
+	}`))
+	if err != nil {
+		panic(err)
 	}
+	return p
+}
+
+func mustParsePolicy(t *testing.T, raw string) Policy {
+	t.Helper()
+	p, err := parseConfig([]byte(raw))
+	if err != nil {
+		t.Fatalf("parseConfig: %v", err)
+	}
+	return p
 }
 
 func request(h http.Handler, method, target, body string, headers map[string]string) *httptest.ResponseRecorder {
@@ -58,7 +76,7 @@ func post(h http.Handler, target, body string, headers map[string]string) *httpt
 func notifySourceRequest(t *testing.T, target, body string, headers map[string]string) (*httptest.ResponseRecorder, *fakeFCMSender) {
 	t.Helper()
 	sender := &fakeFCMSender{}
-	h := NewHandler(testConfig(), sender)
+	h := NewHandler(testPolicy(), sender)
 	merged := map[string]string{"Authorization": "Bearer tok-neo2"}
 	for k, v := range headers {
 		merged[k] = v
@@ -116,7 +134,7 @@ func requireTruncatedData(t *testing.T, data map[string]string, wantLabel string
 
 func TestHealthz_Returns200WithoutAuth(t *testing.T) {
 	sender := &fakeFCMSender{}
-	h := NewHandler(testConfig(), sender)
+	h := NewHandler(testPolicy(), sender)
 
 	req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
 	rec := httptest.NewRecorder()
@@ -143,7 +161,7 @@ func TestNotify_RejectsMissingInvalidOrRevokedCredentials(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			sender := &fakeFCMSender{}
-			h := NewHandler(testConfig(), sender)
+			h := NewHandler(testPolicy(), sender)
 
 			headers := map[string]string{}
 			if tc.auth != "" {
@@ -174,7 +192,7 @@ func TestNotify_AcceptsBearerAndQueryTokenAndSendsDataOnlyHighPriority(t *testin
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			sender := &fakeFCMSender{}
-			h := NewHandler(testConfig(), sender)
+			h := NewHandler(testPolicy(), sender)
 
 			body := `{"title":"Gatus: API","body":"502 Bad Gateway","source":"cron","url":"https://gatus.example.com"}`
 			headers := map[string]string{}
@@ -208,11 +226,14 @@ func TestNotify_AcceptsBearerAndQueryTokenAndSendsDataOnlyHighPriority(t *testin
 }
 
 func TestNotify_AcceptsArbitraryTokenStrings(t *testing.T) {
-	cfg := Config{Topic: "alerts", Topics: []string{"alerts"}, Tokens: []Token{
-		{Label: "odd.one", Token: "any chars: with spaces & ünïcode!", Sources: []string{"gatus/api"}},
-	}}
+	policy := mustParsePolicy(t, `{
+		"default_topic": "alerts",
+		"topics": ["alerts"],
+		"sources": [{"name": "gatus/api"}],
+		"tokens": [{"label": "odd.one", "token": "any chars: with spaces & ünïcode!", "sources": ["gatus/api"]}]
+	}`)
 	sender := &fakeFCMSender{}
-	h := NewHandler(cfg, sender)
+	h := NewHandler(policy, sender)
 
 	rec := post(h, "/notify", `{"title":"Hi","source":"gatus/api"}`, map[string]string{
 		"Authorization": "Bearer any chars: with spaces & ünïcode!",
@@ -241,7 +262,7 @@ func TestNotify_RejectsMalformedJSONAndUnknownPriority(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			sender := &fakeFCMSender{}
-			h := NewHandler(testConfig(), sender)
+			h := NewHandler(testPolicy(), sender)
 
 			rec := post(h, "/notify", tc.body, map[string]string{"Authorization": "Bearer tok-neo2"})
 
@@ -255,9 +276,7 @@ func TestNotify_CustomTopicAndExplicitPriorities(t *testing.T) {
 	for _, prio := range []string{"info", "low", "normal", "high", "urgent"} {
 		t.Run("priority_"+prio, func(t *testing.T) {
 			sender := &fakeFCMSender{}
-			cfg := testConfig()
-			cfg.Topic = "homelab-alerts"
-			h := NewHandler(cfg, sender)
+			h := NewHandler(testPolicyWithTopic("homelab-alerts"), sender)
 
 			rec := post(h, "/notify",
 				`{"title":"T","source":"gatus/api","priority":"`+prio+`"}`,
@@ -368,7 +387,7 @@ func TestNotify_PercentDecodesSourceAndRejectsBadEncoding(t *testing.T) {
 
 	t.Run("bad percent encoding in query returns 400 even when fallback exists", func(t *testing.T) {
 		sender := &fakeFCMSender{}
-		h := NewHandler(testConfig(), sender)
+		h := NewHandler(testPolicy(), sender)
 
 		rec := post(h, "/notify?source=%ZZ", `{"title":"Hi"}`, map[string]string{"Authorization": "Bearer tok-backup"})
 
@@ -378,7 +397,7 @@ func TestNotify_PercentDecodesSourceAndRejectsBadEncoding(t *testing.T) {
 
 	t.Run("double-encoded value is not decoded twice", func(t *testing.T) {
 		sender := &fakeFCMSender{}
-		h := NewHandler(testConfig(), sender)
+		h := NewHandler(testPolicy(), sender)
 
 		rec := post(h, "/notify", `{"title":"Hi","source":"gatus%252Fapi"}`,
 			map[string]string{"Authorization": "Bearer tok-neo2"})
@@ -418,7 +437,7 @@ func TestNotify_SourceAuthorizationErrors(t *testing.T) {
 
 func TestNotify_SingleSourceTokenFallsBackWhenSourceOmitted(t *testing.T) {
 	sender := &fakeFCMSender{}
-	h := NewHandler(testConfig(), sender)
+	h := NewHandler(testPolicy(), sender)
 
 	rec := post(h, "/notify", `{"title":"Hi"}`, map[string]string{"Authorization": "Bearer tok-backup"})
 	requireStatus(t, rec, http.StatusOK)
@@ -444,7 +463,7 @@ func TestNotify_TruncatesOversizedBodyUTF8SafelyWithin4096Bytes(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			sender := &fakeFCMSender{}
-			h := NewHandler(testConfig(), sender)
+			h := NewHandler(testPolicy(), sender)
 
 			payload, _ := json.Marshal(map[string]string{
 				"title":  "Disk Full",
@@ -462,11 +481,14 @@ func TestNotify_TruncatesOversizedBodyUTF8SafelyWithin4096Bytes(t *testing.T) {
 }
 
 func TestNotify_LabelCountsToward4096ByteBudget(t *testing.T) {
-	cfg := Config{Topic: "alerts", Topics: []string{"alerts"}, Tokens: []Token{
-		{Label: strings.Repeat("L", 64), Token: "tok", Sources: []string{"gatus/api"}},
-	}}
+	policy := mustParsePolicy(t, `{
+		"default_topic": "alerts",
+		"topics": ["alerts"],
+		"sources": [{"name": "gatus/api"}],
+		"tokens": [{"label": "`+strings.Repeat("L", 64)+`", "token": "tok", "sources": ["gatus/api"]}]
+	}`)
 	sender := &fakeFCMSender{}
-	h := NewHandler(cfg, sender)
+	h := NewHandler(policy, sender)
 
 	payload, _ := json.Marshal(map[string]string{
 		"title":  "Big",
@@ -489,14 +511,19 @@ func TestNotify_LabelCountsToward4096ByteBudget(t *testing.T) {
 }
 
 func TestNotify_RotationOverlapWithDuplicateLabels(t *testing.T) {
-	cfg := Config{Topic: "alerts", Topics: []string{"alerts"}, Tokens: []Token{
-		{Label: "neo2", Token: "old-secret", Sources: []string{"gatus/api"}},
-		{Label: "neo2", Token: "new-secret", Sources: []string{"gatus/api"}},
-	}}
+	policy := mustParsePolicy(t, `{
+		"default_topic": "alerts",
+		"topics": ["alerts"],
+		"sources": [{"name": "gatus/api"}],
+		"tokens": [
+			{"label": "neo2", "token": "old-secret", "sources": ["gatus/api"]},
+			{"label": "neo2", "token": "new-secret", "sources": ["gatus/api"]}
+		]
+	}`)
 	for _, secret := range []string{"old-secret", "new-secret"} {
 		t.Run(secret, func(t *testing.T) {
 			sender := &fakeFCMSender{}
-			h := NewHandler(cfg, sender)
+			h := NewHandler(policy, sender)
 
 			rec := post(h, "/notify", `{"title":"Hi","source":"gatus/api"}`,
 				map[string]string{"Authorization": "Bearer " + secret})
@@ -511,7 +538,7 @@ func TestNotify_RotationOverlapWithDuplicateLabels(t *testing.T) {
 func TestNotify_RejectsEmptyTokenListNonBodyOverflowAndUpstreamFailure(t *testing.T) {
 	t.Run("empty token list fails closed", func(t *testing.T) {
 		sender := &fakeFCMSender{}
-		h := NewHandler(Config{}, sender)
+		h := NewHandler(Policy{}, sender)
 
 		rec := post(h, "/notify", `{"title":"Hi","source":"gatus/api"}`, nil)
 
@@ -520,7 +547,7 @@ func TestNotify_RejectsEmptyTokenListNonBodyOverflowAndUpstreamFailure(t *testin
 
 	t.Run("non-body fields exceeding 4096 bytes return 400", func(t *testing.T) {
 		sender := &fakeFCMSender{}
-		h := NewHandler(testConfig(), sender)
+		h := NewHandler(testPolicy(), sender)
 
 		payload, _ := json.Marshal(map[string]string{
 			"title":  strings.Repeat("T", 4100),
@@ -537,7 +564,7 @@ func TestNotify_RejectsEmptyTokenListNonBodyOverflowAndUpstreamFailure(t *testin
 
 	t.Run("upstream fcm failure returns 502", func(t *testing.T) {
 		sender := &fakeFCMSender{err: errors.New("fcm down")}
-		h := NewHandler(testConfig(), sender)
+		h := NewHandler(testPolicy(), sender)
 
 		rec := post(h, "/notify", `{"title":"Hi","source":"gatus/api"}`,
 			map[string]string{"Authorization": "Bearer tok-neo2"})
@@ -549,7 +576,7 @@ func TestNotify_RejectsEmptyTokenListNonBodyOverflowAndUpstreamFailure(t *testin
 func TestNotify_ImageURLSerializationAnd4KBBudget(t *testing.T) {
 	t.Run("serializes optional image URL to FCM data map", func(t *testing.T) {
 		sender := &fakeFCMSender{}
-		h := NewHandler(testConfig(), sender)
+		h := NewHandler(testPolicy(), sender)
 
 		body := `{"title":"Snapshot","body":"Motion detected","source":"gatus/api","image":"https://cam.example.com/snap.jpg"}`
 		rec := post(h, "/notify", body, map[string]string{"Authorization": "Bearer tok-neo2"})
@@ -563,7 +590,7 @@ func TestNotify_ImageURLSerializationAnd4KBBudget(t *testing.T) {
 
 	t.Run("omits image key when not provided", func(t *testing.T) {
 		sender := &fakeFCMSender{}
-		h := NewHandler(testConfig(), sender)
+		h := NewHandler(testPolicy(), sender)
 
 		rec := post(h, "/notify", `{"title":"Ping","source":"gatus/api"}`,
 			map[string]string{"Authorization": "Bearer tok-neo2"})
@@ -578,7 +605,7 @@ func TestNotify_ImageURLSerializationAnd4KBBudget(t *testing.T) {
 
 	t.Run("rejects oversized image exceeding 4096 bytes", func(t *testing.T) {
 		sender := &fakeFCMSender{}
-		h := NewHandler(testConfig(), sender)
+		h := NewHandler(testPolicy(), sender)
 
 		payload, _ := json.Marshal(map[string]string{
 			"title":  "Snapshot",
@@ -593,7 +620,7 @@ func TestNotify_ImageURLSerializationAnd4KBBudget(t *testing.T) {
 
 	t.Run("truncates body to fit image within 4096 bytes", func(t *testing.T) {
 		sender := &fakeFCMSender{}
-		h := NewHandler(testConfig(), sender)
+		h := NewHandler(testPolicy(), sender)
 
 		imgURL := "https://cam.example.com/" + strings.Repeat("x", 500)
 		payload, _ := json.Marshal(map[string]string{
@@ -619,7 +646,7 @@ func TestNotify_ImageURLSerializationAnd4KBBudget(t *testing.T) {
 func TestNotify_DedupeKeyAndClearSerializationAnd4KBBudget(t *testing.T) {
 	t.Run("serializes optional dedupe_key and clear=true to FCM data map", func(t *testing.T) {
 		sender := &fakeFCMSender{}
-		h := NewHandler(testConfig(), sender)
+		h := NewHandler(testPolicy(), sender)
 
 		body := `{"title":"Disk Full","body":"Resolved","source":"gatus/api","dedupe_key":"disk-neo2","clear":true}`
 		rec := post(h, "/notify", body, map[string]string{"Authorization": "Bearer tok-neo2"})
@@ -637,7 +664,7 @@ func TestNotify_DedupeKeyAndClearSerializationAnd4KBBudget(t *testing.T) {
 
 	t.Run("omits dedupe_key and clear when empty or false", func(t *testing.T) {
 		sender := &fakeFCMSender{}
-		h := NewHandler(testConfig(), sender)
+		h := NewHandler(testPolicy(), sender)
 
 		rec := post(h, "/notify", `{"title":"Ping","source":"gatus/api","clear":false}`,
 			map[string]string{"Authorization": "Bearer tok-neo2"})
@@ -654,7 +681,7 @@ func TestNotify_DedupeKeyAndClearSerializationAnd4KBBudget(t *testing.T) {
 
 	t.Run("rejects oversized dedupe_key exceeding 4096 bytes", func(t *testing.T) {
 		sender := &fakeFCMSender{}
-		h := NewHandler(testConfig(), sender)
+		h := NewHandler(testPolicy(), sender)
 
 		payload, _ := json.Marshal(map[string]any{
 			"title":      "Alert",
@@ -669,7 +696,7 @@ func TestNotify_DedupeKeyAndClearSerializationAnd4KBBudget(t *testing.T) {
 
 	t.Run("truncates body to fit dedupe_key and clear within 4096 bytes", func(t *testing.T) {
 		sender := &fakeFCMSender{}
-		h := NewHandler(testConfig(), sender)
+		h := NewHandler(testPolicy(), sender)
 
 		dedupeKey := "incident-" + strings.Repeat("x", 500)
 		payload, _ := json.Marshal(map[string]any{
@@ -716,7 +743,7 @@ func TestGotifyMessage_Auth(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			sender := &fakeFCMSender{}
-			h := NewHandler(testConfig(), sender)
+			h := NewHandler(testPolicy(), sender)
 
 			headers := map[string]string{}
 			if tc.header != "" {
@@ -740,9 +767,7 @@ func TestGotifyMessage_Auth(t *testing.T) {
 func TestGotifyMessage_PayloadMappingAndResponse(t *testing.T) {
 	t.Run("decodes Gotify payload, ignores unknown fields, extracts extras, and returns Gotify JSON", func(t *testing.T) {
 		sender := &fakeFCMSender{}
-		cfg := testConfig()
-		cfg.Topic = "homelab"
-		h := NewHandler(cfg, sender)
+		h := NewHandler(testPolicyWithTopic("homelab"), sender)
 
 		body := `{
 			"title": "Proxmox Backup",
@@ -814,7 +839,7 @@ func TestGotifyMessage_PayloadMappingAndResponse(t *testing.T) {
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
 				sender := &fakeFCMSender{}
-				h := NewHandler(testConfig(), sender)
+				h := NewHandler(testPolicy(), sender)
 
 				rec := post(h, "/gotify/message", tc.body,
 					map[string]string{"Authorization": "Bearer tok-backup"})
@@ -830,7 +855,7 @@ func TestGotifyMessage_PayloadMappingAndResponse(t *testing.T) {
 	t.Run("rejects malformed JSON with 400", func(t *testing.T) {
 		for _, body := range []string{"", "null", "{bad", `{"title":"a"}{"title":"b"}`} {
 			sender := &fakeFCMSender{}
-			h := NewHandler(testConfig(), sender)
+			h := NewHandler(testPolicy(), sender)
 
 			rec := post(h, "/gotify/message", body, map[string]string{"Authorization": "Bearer tok-backup"})
 
@@ -876,7 +901,7 @@ func runCompatSourceResolution(
 
 	t.Run("single-source token uses its only source when none named", func(t *testing.T) {
 		sender := &fakeFCMSender{}
-		h := NewHandler(testConfig(), sender)
+		h := NewHandler(testPolicy(), sender)
 
 		target := compatTarget(base, authQuery("tok-backup"), "")
 		rec := post(h, target, `{"title":"Ping"}`, withSource("tok-backup", ""))
@@ -889,7 +914,7 @@ func runCompatSourceResolution(
 
 	t.Run("multi-source token must name a source", func(t *testing.T) {
 		sender := &fakeFCMSender{}
-		h := NewHandler(testConfig(), sender)
+		h := NewHandler(testPolicy(), sender)
 
 		target := compatTarget(base, authQuery("tok-neo2"), "")
 		rec := post(h, target, `{"title":"Ping"}`, withSource("tok-neo2", ""))
@@ -912,7 +937,7 @@ func runCompatSourceResolution(
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
 				sender := &fakeFCMSender{}
-				h := NewHandler(testConfig(), sender)
+				h := NewHandler(testPolicy(), sender)
 
 				target := compatTarget(base, authQuery("tok-neo2"), tc.source)
 				rec := post(h, target, `{"title":"Ping"}`, withSource("tok-neo2", tc.header))
@@ -941,7 +966,7 @@ func runCompatSourceResolution(
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
 				sender := &fakeFCMSender{}
-				h := NewHandler(testConfig(), sender)
+				h := NewHandler(testPolicy(), sender)
 
 				target := compatTarget(base, authQuery("tok-backup"), tc.source)
 				rec := post(h, target, `{"title":"Ping"}`, withSource("tok-backup", tc.header))
@@ -965,7 +990,7 @@ func TestGotifyMessage_SourceResolution(t *testing.T) {
 
 	t.Run("allows empty message", func(t *testing.T) {
 		sender := &fakeFCMSender{}
-		h := NewHandler(testConfig(), sender)
+		h := NewHandler(testPolicy(), sender)
 
 		rec := post(h, "/gotify/message", `{"title":"Ping"}`,
 			map[string]string{"X-Gotify-Key": "tok-backup"})
@@ -1009,7 +1034,7 @@ func TestNtfy_Auth(t *testing.T) {
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
 				sender := &fakeFCMSender{}
-				h := NewHandler(testConfig(), sender)
+				h := NewHandler(testPolicy(), sender)
 
 				rec := ntfyRequest(h, tc.method, tc.target, "ping", tc.headers)
 
@@ -1038,7 +1063,7 @@ func TestNtfy_Auth(t *testing.T) {
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
 				sender := &fakeFCMSender{}
-				h := NewHandler(testConfig(), sender)
+				h := NewHandler(testPolicy(), sender)
 
 				rec := ntfyRequest(h, http.MethodPost, tc.target, "ping", tc.headers)
 
@@ -1052,9 +1077,7 @@ func TestNtfy_Auth(t *testing.T) {
 func TestNtfy_PayloadMappingAndResponse(t *testing.T) {
 	t.Run("decodes ntfy JSON, ignores unknown fields, maps fields, and returns ntfy JSON", func(t *testing.T) {
 		sender := &fakeFCMSender{}
-		cfg := testConfig()
-		cfg.Topic = "homelab"
-		h := NewHandler(cfg, sender)
+		h := NewHandler(testPolicyWithTopic("homelab"), sender)
 
 		body := `{
 			"topic": "backups",
@@ -1131,7 +1154,7 @@ func TestNtfy_PayloadMappingAndResponse(t *testing.T) {
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
 				sender := &fakeFCMSender{}
-				h := NewHandler(testConfig(), sender)
+				h := NewHandler(testPolicy(), sender)
 
 				body := `{"title":"T"}`
 				if tc.priority != "" {
@@ -1152,7 +1175,7 @@ func TestNtfy_PayloadMappingAndResponse(t *testing.T) {
 		t.Run("rejects unknown priority alias and out-of-range numbers", func(t *testing.T) {
 			for _, raw := range []string{`"extreme"`, "6", "0"} {
 				sender := &fakeFCMSender{}
-				h := NewHandler(testConfig(), sender)
+				h := NewHandler(testPolicy(), sender)
 
 				rec := ntfyRequest(h, http.MethodPost, "/ntfy", `{"title":"T","priority":`+raw+`}`, map[string]string{
 					"Authorization": "Bearer tok-backup",
@@ -1197,7 +1220,7 @@ func TestNtfy_PayloadMappingAndResponse(t *testing.T) {
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
 				sender := &fakeFCMSender{}
-				h := NewHandler(testConfig(), sender)
+				h := NewHandler(testPolicy(), sender)
 
 				tc.headers["Authorization"] = "Bearer tok-backup"
 				rec := ntfyRequest(h, http.MethodPost, "/ntfy", "line one\nline two", tc.headers)
@@ -1222,7 +1245,7 @@ func TestNtfy_PayloadMappingAndResponse(t *testing.T) {
 
 	t.Run("decodes RFC 2047 header values", func(t *testing.T) {
 		sender := &fakeFCMSender{}
-		h := NewHandler(testConfig(), sender)
+		h := NewHandler(testPolicy(), sender)
 		encoded := func(s string) string { return mime.BEncoding.Encode("UTF-8", s) }
 
 		rec := ntfyRequest(h, http.MethodPost, "/ntfy", "body", map[string]string{
@@ -1275,7 +1298,7 @@ func TestNtfy_PayloadMappingAndResponse(t *testing.T) {
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
 				sender := &fakeFCMSender{}
-				h := NewHandler(testConfig(), sender)
+				h := NewHandler(testPolicy(), sender)
 
 				rec := ntfyRequest(h, http.MethodPost, "/ntfy", tc.body, tc.headers)
 
@@ -1290,7 +1313,7 @@ func TestNtfy_PayloadMappingAndResponse(t *testing.T) {
 	t.Run("rejects malformed JSON with 400", func(t *testing.T) {
 		for _, body := range []string{"", "null", "{bad", `{"a":1}{"a":2}`} {
 			sender := &fakeFCMSender{}
-			h := NewHandler(testConfig(), sender)
+			h := NewHandler(testPolicy(), sender)
 
 			rec := ntfyRequest(h, http.MethodPost, "/ntfy", body, map[string]string{
 				"Authorization": "Bearer tok-backup",
@@ -1307,7 +1330,7 @@ func TestNtfy_PayloadMappingAndResponse(t *testing.T) {
 
 func TestNtfy_TruncatesOversizedBodyWithin4096Bytes(t *testing.T) {
 	sender := &fakeFCMSender{}
-	h := NewHandler(testConfig(), sender)
+	h := NewHandler(testPolicy(), sender)
 
 	payload, _ := json.Marshal(map[string]string{
 		"title":   "Disk Full",
@@ -1379,9 +1402,7 @@ func TestNtfy_TopicRouting(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			sender := &fakeFCMSender{}
-			cfg := testConfig()
-			cfg.Topic = "homelab"
-			h := NewHandler(cfg, sender)
+			h := NewHandler(testPolicyWithTopic("homelab"), sender)
 
 			headers := map[string]string{"Authorization": "Bearer tok-backup"}
 			for k, v := range tc.headers {
@@ -1416,7 +1437,7 @@ func TestNtfy_TopicRouting(t *testing.T) {
 	for _, tc := range invalid {
 		t.Run("rejects invalid topic: "+tc.name, func(t *testing.T) {
 			sender := &fakeFCMSender{}
-			h := NewHandler(testConfig(), sender)
+			h := NewHandler(testPolicy(), sender)
 
 			rec := ntfyRequest(h, http.MethodPost, tc.target, tc.body, map[string]string{
 				"Authorization": "Bearer tok-backup",
@@ -1467,9 +1488,7 @@ func TestNotify_TopicOverrideFallbackAndValidation(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			sender := &fakeFCMSender{}
-			cfg := testConfig()
-			cfg.Topic = "homelab"
-			h := NewHandler(cfg, sender)
+			h := NewHandler(testPolicyWithTopic("homelab"), sender)
 
 			rec := post(h, tc.target, tc.body, map[string]string{"Authorization": "Bearer tok-neo2"})
 
@@ -1491,7 +1510,7 @@ func TestNotify_TopicOverrideFallbackAndValidation(t *testing.T) {
 	} {
 		t.Run("rejects invalid topic: "+tc.name, func(t *testing.T) {
 			sender := &fakeFCMSender{}
-			h := NewHandler(testConfig(), sender)
+			h := NewHandler(testPolicy(), sender)
 
 			rec := post(h, tc.target, tc.body, map[string]string{"Authorization": "Bearer tok-neo2"})
 
@@ -1538,27 +1557,23 @@ const validConfigJSON = `{
 
 func TestLoadConfig_ReadsConfigFileAndAppliesDefaults(t *testing.T) {
 	path := writeConfigFile(t, validConfigJSON)
-	cfg, creds, err := loadConfig(configEnv(path, "/tmp/sa.json"))
+	policy, port, creds, err := loadConfig(configEnv(path, "/tmp/sa.json"))
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if cfg.Topic != "alerts" || cfg.Port != "8080" || creds != "/tmp/sa.json" {
-		t.Fatalf("unexpected config: %+v creds=%q", cfg, creds)
+	if policy.DefaultTopic != "alerts" || port != "8080" || creds != "/tmp/sa.json" {
+		t.Fatalf("unexpected config: %+v port=%q creds=%q", policy, port, creds)
 	}
-	if got := strings.Join(cfg.Topics, ","); got != "alerts,test" {
-		t.Errorf("expected allowlist [alerts test], got %v", cfg.Topics)
+	if got := strings.Join(policy.Topics, ","); got != "alerts,test" {
+		t.Errorf("expected allowlist [alerts test], got %v", policy.Topics)
 	}
-	if len(cfg.Tokens) != 2 {
-		t.Fatalf("expected 2 tokens, got %d", len(cfg.Tokens))
-	}
-	if cfg.Tokens[0].Label != "neo2" || cfg.Tokens[0].Token != "tok-neo2" ||
-		strings.Join(cfg.Tokens[0].Sources, ",") != "gatus/api,gatus/db" {
-		t.Errorf("unexpected first token: %+v", cfg.Tokens[0])
+	if got := strings.Join(policy.TokenLabels(), ","); got != "neo2,backup" {
+		t.Errorf("expected token labels [neo2 backup], got %v", policy.TokenLabels())
 	}
 
 	// A leftover FCM_TOPIC env var is ignored: topic policy comes from JSON only.
 	env := configEnv(path, "/tmp/sa.json")
-	cfg, _, err = loadConfig(func(k string) string {
+	policy, port, _, err = loadConfig(func(k string) string {
 		switch k {
 		case "FCM_TOPIC":
 			return "homelab"
@@ -1571,22 +1586,22 @@ func TestLoadConfig_ReadsConfigFileAndAppliesDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if cfg.Topic != "alerts" {
-		t.Errorf("expected leftover FCM_TOPIC to be ignored and JSON default_topic used, got topic=%q", cfg.Topic)
+	if policy.DefaultTopic != "alerts" {
+		t.Errorf("expected leftover FCM_TOPIC to be ignored and JSON default_topic used, got topic=%q", policy.DefaultTopic)
 	}
-	if cfg.Port != "9000" {
-		t.Errorf("expected PORT env override, got port=%q", cfg.Port)
+	if port != "9000" {
+		t.Errorf("expected PORT env override, got port=%q", port)
 	}
 }
 
 func TestLoadConfig_RequiresEnvVars(t *testing.T) {
-	_, _, err := loadConfig(func(string) string { return "" })
+	_, _, _, err := loadConfig(func(string) string { return "" })
 	if err == nil || !strings.Contains(err.Error(), "TING_CONFIG") {
 		t.Fatalf("expected TING_CONFIG error, got %v", err)
 	}
 
 	path := writeConfigFile(t, validConfigJSON)
-	_, _, err = loadConfig(func(k string) string {
+	_, _, _, err = loadConfig(func(k string) string {
 		if k == "TING_CONFIG" {
 			return path
 		}
@@ -1597,80 +1612,17 @@ func TestLoadConfig_RequiresEnvVars(t *testing.T) {
 	}
 }
 
-func TestLoadConfig_AllowsUnknownFieldsUnlinkedSourcesAndDuplicateLabels(t *testing.T) {
-	path := writeConfigFile(t, `{
-  "version": 99,
-  "default_topic": "alerts",
-  "topics": ["alerts"],
-  "sources": [{"name": "gatus/api", "icon": "x"}, {"name": "spare"}],
-  "tokens": [
-    {"label": "neo2", "token": "a", "sources": ["gatus/api"], "note": "rotating"},
-    {"label": "neo2", "token": "b", "sources": ["gatus/api"]}
-  ]
-}`)
-	cfg, _, err := loadConfig(configEnv(path, "/tmp/sa.json"))
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if len(cfg.Tokens) != 2 {
-		t.Fatalf("expected 2 tokens, got %d", len(cfg.Tokens))
-	}
-}
-
-func TestLoadConfig_RejectsInvalidConfigs(t *testing.T) {
-	cases := []struct {
-		name    string
-		content string
-		want    string
-	}{
-		{name: "invalid json", content: `{not json`, want: "JSON"},
-		{name: "empty token list", content: `{"sources":[{"name":"a"}],"tokens":[]}`, want: "token"},
-		{name: "missing token list", content: `{"sources":[{"name":"a"}]}`, want: "token"},
-		{name: "invalid source name", content: `{"sources":[{"name":"bad name"}],"tokens":[{"label":"a","token":"t","sources":["bad name"]}]}`, want: "source"},
-		{name: "empty source name", content: `{"sources":[{"name":""}],"tokens":[{"label":"a","token":"t","sources":[""]}]}`, want: "source"},
-		{name: "over-long source name", content: `{"sources":[{"name":"` + strings.Repeat("a", 65) + `"}],"tokens":[{"label":"a","token":"t","sources":["` + strings.Repeat("a", 65) + `"]}]}`, want: "source"},
-		{name: "duplicate source name", content: `{"sources":[{"name":"a"},{"name":"a"}],"tokens":[{"label":"a","token":"t","sources":["a"]}]}`, want: "source"},
-		{name: "token references unknown source", content: `{"sources":[{"name":"a"}],"tokens":[{"label":"a","token":"t","sources":["b"]}]}`, want: "source"},
-		{name: "token links no sources", content: `{"sources":[{"name":"a"}],"tokens":[{"label":"a","token":"t","sources":[]}]}`, want: "source"},
-		{name: "token missing sources", content: `{"sources":[{"name":"a"}],"tokens":[{"label":"a","token":"t"}]}`, want: "source"},
-		{name: "missing label", content: `{"sources":[{"name":"a"}],"tokens":[{"token":"t","sources":["a"]}]}`, want: "label"},
-		{name: "invalid label chars", content: `{"sources":[{"name":"a"}],"tokens":[{"label":"bad label","token":"t","sources":["a"]}]}`, want: "label"},
-		{name: "over-long label", content: `{"sources":[{"name":"a"}],"tokens":[{"label":"` + strings.Repeat("l", 65) + `","token":"t","sources":["a"]}]}`, want: "label"},
-		{name: "missing token value", content: `{"sources":[{"name":"a"}],"tokens":[{"label":"l","sources":["a"]}]}`, want: "token"},
-		{name: "empty token value", content: `{"sources":[{"name":"a"}],"tokens":[{"label":"l","token":"","sources":["a"]}]}`, want: "token"},
-		{name: "duplicate token value", content: `{"sources":[{"name":"a"}],"tokens":[{"label":"l1","token":"same","sources":["a"]},{ "label":"l2","token":"same","sources":["a"]}]}`, want: "duplicate"},
-		{name: "missing default_topic", content: `{"topics":["alerts"],"sources":[{"name":"a"}],"tokens":[{"label":"a","token":"t","sources":["a"]}]}`, want: "default_topic"},
-		{name: "invalid default_topic charset", content: `{"default_topic":"bad/topic","topics":["alerts"],"sources":[{"name":"a"}],"tokens":[{"label":"a","token":"t","sources":["a"]}]}`, want: "default_topic"},
-		{name: "missing topics array", content: `{"default_topic":"alerts","sources":[{"name":"a"}],"tokens":[{"label":"a","token":"t","sources":["a"]}]}`, want: "topics"},
-		{name: "empty topics array", content: `{"default_topic":"alerts","topics":[],"sources":[{"name":"a"}],"tokens":[{"label":"a","token":"t","sources":["a"]}]}`, want: "topics"},
-		{name: "invalid topic entry", content: `{"default_topic":"alerts","topics":["alerts","bad/topic"],"sources":[{"name":"a"}],"tokens":[{"label":"a","token":"t","sources":["a"]}]}`, want: "invalid topic"},
-		{name: "duplicate topic entry", content: `{"default_topic":"alerts","topics":["alerts","alerts"],"sources":[{"name":"a"}],"tokens":[{"label":"a","token":"t","sources":["a"]}]}`, want: "duplicate topic"},
-		{name: "default_topic not in topics", content: `{"default_topic":"test","topics":["alerts"],"sources":[{"name":"a"}],"tokens":[{"label":"a","token":"t","sources":["a"]}]}`, want: "allowlist"},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			path := writeConfigFile(t, tc.content)
-			_, _, err := loadConfig(configEnv(path, "/tmp/sa.json"))
-			if err == nil {
-				t.Fatalf("expected error, got nil")
-			}
-			if !strings.Contains(strings.ToLower(err.Error()), strings.ToLower(tc.want)) {
-				t.Errorf("expected error mentioning %q, got %v", tc.want, err)
-			}
-		})
-	}
-
+func TestLoadConfig_RejectsFileReadErrors(t *testing.T) {
 	t.Run("missing config file", func(t *testing.T) {
 		missing := filepath.Join(t.TempDir(), "absent.json")
-		_, _, err := loadConfig(configEnv(missing, "/tmp/sa.json"))
+		_, _, _, err := loadConfig(configEnv(missing, "/tmp/sa.json"))
 		if err == nil {
 			t.Fatalf("expected error for missing config file, got nil")
 		}
 	})
 
 	t.Run("unreadable config path is a directory", func(t *testing.T) {
-		_, _, err := loadConfig(configEnv(t.TempDir(), "/tmp/sa.json"))
+		_, _, _, err := loadConfig(configEnv(t.TempDir(), "/tmp/sa.json"))
 		if err == nil {
 			t.Fatalf("expected error for unreadable config file, got nil")
 		}
@@ -1732,7 +1684,7 @@ func TestTopicAllowlist_RejectsNonAllowedDestinations(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			sender := &fakeFCMSender{}
-			h := NewHandler(testConfig(), sender)
+			h := NewHandler(testPolicy(), sender)
 
 			rec := request(h, tc.method, tc.target, tc.body, tc.headers)
 
@@ -1807,7 +1759,7 @@ func TestTopicAllowlist_AllowsListedDestinationsAndRecordsTopic(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			sender := &fakeFCMSender{}
-			h := NewHandler(testConfig(), sender)
+			h := NewHandler(testPolicy(), sender)
 
 			rec := request(h, tc.method, tc.target, tc.body, tc.headers)
 
@@ -1850,7 +1802,7 @@ func TestTopicQuery_MalformedPercentEncodingReturns400(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			sender := &fakeFCMSender{}
-			h := NewHandler(testConfig(), sender)
+			h := NewHandler(testPolicy(), sender)
 
 			rec := request(h, http.MethodPost, tc.target, tc.body, tc.headers)
 
@@ -1867,7 +1819,7 @@ func TestNotify_AcceptsCaseInsensitiveBearerScheme(t *testing.T) {
 	for _, header := range []string{"bearer tok-backup", "BeArEr tok-backup"} {
 		t.Run(header, func(t *testing.T) {
 			sender := &fakeFCMSender{}
-			h := NewHandler(testConfig(), sender)
+			h := NewHandler(testPolicy(), sender)
 
 			rec := post(h, "/notify", `{"title":"Hi"}`, map[string]string{"Authorization": header})
 
