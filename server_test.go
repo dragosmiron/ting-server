@@ -2000,9 +2000,6 @@ func TestDispatchAlert_AppliesDeadlineWithinWriteTimeoutAndReturns502(t *testing
 	if !sender.hasDeadline {
 		t.Fatal("expected dispatchAlert to pass a context with a deadline")
 	}
-	if remaining := time.Until(sender.deadlineSeen); remaining > dispatchTimeout {
-		t.Fatalf("expected deadline within %s, got %s", dispatchTimeout, remaining)
-	}
 
 	// Verify dispatchTimeout itself is strictly shorter than the HTTP server WriteTimeout (20s).
 	if dispatchTimeout >= 20*time.Second {
@@ -2027,6 +2024,9 @@ func TestDispatchAlert_AppliesDeadlineWithinWriteTimeoutAndReturns502(t *testing
 	}
 	if !noDeadlineSender.hasDeadline {
 		t.Fatal("expected dispatchAlert to attach a deadline even when parent context has none")
+	}
+	if remaining := time.Until(noDeadlineSender.deadlineSeen); remaining > dispatchTimeout {
+		t.Fatalf("expected no-deadline parent to get deadline within %s, got %s", dispatchTimeout, remaining)
 	}
 	if time.Since(start) > 2*time.Second {
 		t.Fatalf("expected prompt return on canceled context, took %s", time.Since(start))
