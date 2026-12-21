@@ -1863,6 +1863,49 @@ func TestTopicQuery_MalformedPercentEncodingReturns400(t *testing.T) {
 	}
 }
 
+func TestIngest_MissingSourcePrecedesInvalidPercentEncodedTopic(t *testing.T) {
+	cases := []struct {
+		name    string
+		target  string
+		body    string
+		headers map[string]string
+	}{
+		{
+			name:    "notify",
+			target:  "/notify?topic=%ZZ",
+			body:    `{"title":"Hi"}`,
+			headers: map[string]string{"Authorization": "Bearer tok-neo2"},
+		},
+		{
+			name:    "gotify",
+			target:  "/gotify/message?topic=%ZZ",
+			body:    `{"title":"T","message":"m"}`,
+			headers: map[string]string{"X-Gotify-Key": "tok-neo2"},
+		},
+		{
+			name:    "ntfy",
+			target:  "/ntfy?topic=%ZZ",
+			body:    `{"title":"T","message":"m","topic":"%ZZ"}`,
+			headers: map[string]string{"Authorization": "Bearer tok-neo2", "Content-Type": "application/json"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			sender := &fakeFCMSender{}
+			h := NewHandler(testConfig(), sender)
+
+			rec := request(h, http.MethodPost, tc.target, tc.body, tc.headers)
+
+			requireStatus(t, rec, http.StatusBadRequest)
+			if !strings.Contains(rec.Body.String(), "missing source") {
+				t.Errorf("expected body to contain 'missing source', got %q", rec.Body.String())
+			}
+			requireMessages(t, sender, 0)
+		})
+	}
+}
+
 func TestNotify_AcceptsCaseInsensitiveBearerScheme(t *testing.T) {
 	for _, header := range []string{"bearer tok-backup", "BeArEr tok-backup"} {
 		t.Run(header, func(t *testing.T) {

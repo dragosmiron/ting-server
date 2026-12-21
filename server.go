@@ -113,109 +113,147 @@ func NewHandler(cfg Config, sender FCMSender) http.Handler {
 	return mux
 }
 
-func (h *handler) notify(w http.ResponseWriter, r *http.Request) {
-	tok, ok := h.authenticate(r, false, false)
+type ingestInput struct {
+	alert         Alert
+	bodySource    string
+	topic         string
+	encodedTopic  string
+	writeResponse func(w http.ResponseWriter)
+}
+
+type ingestRoute struct {
+	acceptGotifyKey bool
+	acceptNtfyAuth  bool
+	queryTopic      string
+	decodeErr       string
+	decode          func(r *http.Request) (*ingestInput, bool)
+}
+
+func (h *handler) ingest(w http.ResponseWriter, r *http.Request, route ingestRoute) {
+	tok, ok := h.authenticate(r, route.acceptGotifyKey, route.acceptNtfyAuth)
 	if !ok {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
 
-	var alert *Alert
-	if !decodeJSON(r, &alert, true) || alert == nil {
-		http.Error(w, "invalid json", http.StatusBadRequest)
+	in, ok := route.decode(r)
+	if !ok || in == nil {
+		http.Error(w, route.decodeErr, http.StatusBadRequest)
 		return
 	}
 
-	requestedTopic := alert.Topic
-	qTopic, qErr := queryParam(r, "topic")
-	if qErr != nil {
+	encodedSource := r.Header.Get("X-Source")
+	if encodedSource == "" {
+		encodedSource = in.bodySource
+	}
+	source, err := decodeField(r, "source", encodedSource, "")
+	if err != nil {
+		http.Error(w, "invalid source", http.StatusBadRequest)
+		return
+	}
+	if source == "" {
+		if len(tok.sources) != 1 {
+			http.Error(w, "missing source", http.StatusBadRequest)
+			return
+		}
+		source = tok.sources[0]
+	} else {
+		if !validSourceRe.MatchString(source) {
+			http.Error(w, "invalid source", http.StatusBadRequest)
+			return
+		}
+		allowed := false
+		for _, s := range tok.sources {
+			if s == source {
+				allowed = true
+				break
+			}
+		}
+		if !allowed {
+			http.Error(w, "source not allowed", http.StatusForbidden)
+			return
+		}
+	}
+	in.alert.Source = source
+
+	topic, err := decodeField(r, route.queryTopic, in.encodedTopic, in.topic)
+	if err != nil {
 		http.Error(w, "invalid topic", http.StatusBadRequest)
 		return
 	}
-	if qTopic != "" {
-		requestedTopic = qTopic
-	}
 
-	source, ok := h.requestSource(w, r, tok, alert.Source)
-	if !ok {
-		return
-	}
-	alert.Source = source
-
-	if status, msg := h.dispatchAlert(r.Context(), requestedTopic, *alert, tok.label); status != 0 {
+	if status, msg := h.dispatchAlert(r.Context(), topic, in.alert, tok.label); status != 0 {
 		http.Error(w, msg, status)
 		return
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write([]byte(`{"status":"sent"}` + "\n"))
+	in.writeResponse(w)
+}
+
+func (h *handler) notify(w http.ResponseWriter, r *http.Request) {
+	h.ingest(w, r, ingestRoute{
+		queryTopic: "topic",
+		decodeErr:  "invalid json",
+		decode: func(r *http.Request) (*ingestInput, bool) {
+			var alert *Alert
+			if !decodeJSON(r, &alert, true) || alert == nil {
+				return nil, false
+			}
+			return &ingestInput{
+				alert:      *alert,
+				bodySource: alert.Source,
+				topic:      alert.Topic,
+				writeResponse: func(w http.ResponseWriter) {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write([]byte(`{"status":"sent"}` + "\n"))
+				},
+			}, true
+		},
+	})
 }
 
 func (h *handler) gotifyMessage(w http.ResponseWriter, r *http.Request) {
-	tok, ok := h.authenticate(r, true, false)
-	if !ok {
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
-		return
-	}
-
-	var req *gotifyRequest
-	if !decodeJSON(r, &req, false) || req == nil {
-		http.Error(w, "invalid json", http.StatusBadRequest)
-		return
-	}
-
-	source, ok := h.requestSource(w, r, tok, "")
-	if !ok {
-		return
-	}
-
-	alert := Alert{
-		Title:    req.Title,
-		Body:     req.Message,
-		Priority: mapGotifyPriority(req.Priority),
-		Source:   source,
-	}
-	if req.Extras.Notification != nil {
-		if req.Extras.Notification.Click != nil {
-			alert.URL = req.Extras.Notification.Click.URL
-		}
-		alert.Image = req.Extras.Notification.BigImageURL
-	}
-
-	topic, topicErr := queryParam(r, "topic")
-	if topicErr != nil {
-		http.Error(w, "invalid topic", http.StatusBadRequest)
-		return
-	}
-	if topic == "" {
-		if headerTopic := r.Header.Get("X-Topic"); headerTopic != "" {
-			decoded, err := url.PathUnescape(headerTopic)
-			if err != nil {
-				http.Error(w, "invalid topic", http.StatusBadRequest)
-				return
+	h.ingest(w, r, ingestRoute{
+		acceptGotifyKey: true,
+		queryTopic:      "topic",
+		decodeErr:       "invalid json",
+		decode: func(r *http.Request) (*ingestInput, bool) {
+			var req *gotifyRequest
+			if !decodeJSON(r, &req, false) || req == nil {
+				return nil, false
 			}
-			topic = decoded
-		}
-	}
-
-	if status, msg := h.dispatchAlert(r.Context(), topic, alert, tok.label); status != 0 {
-		http.Error(w, msg, status)
-		return
-	}
-
-	respPriority := 0
-	if req.Priority != nil {
-		respPriority = *req.Priority
-	}
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	_ = json.NewEncoder(w).Encode(gotifyResponse{
-		ID:       1,
-		AppID:    1,
-		Title:    req.Title,
-		Message:  req.Message,
-		Priority: respPriority,
+			alert := Alert{
+				Title:    req.Title,
+				Body:     req.Message,
+				Priority: mapGotifyPriority(req.Priority),
+			}
+			if req.Extras.Notification != nil {
+				if req.Extras.Notification.Click != nil {
+					alert.URL = req.Extras.Notification.Click.URL
+				}
+				alert.Image = req.Extras.Notification.BigImageURL
+			}
+			respPriority := 0
+			if req.Priority != nil {
+				respPriority = *req.Priority
+			}
+			return &ingestInput{
+				alert:        alert,
+				encodedTopic: r.Header.Get("X-Topic"),
+				writeResponse: func(w http.ResponseWriter) {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusOK)
+					_ = json.NewEncoder(w).Encode(gotifyResponse{
+						ID:       1,
+						AppID:    1,
+						Title:    req.Title,
+						Message:  req.Message,
+						Priority: respPriority,
+					})
+				},
+			}, true
+		},
 	})
 }
 
@@ -253,44 +291,35 @@ func decodeJSON(r *http.Request, dst any, disallowUnknown bool) bool {
 }
 
 func (h *handler) ntfy(w http.ResponseWriter, r *http.Request) {
-	tok, ok := h.authenticate(r, false, true)
-	if !ok {
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
-		return
-	}
-
-	req, ok := decodeNtfyRequest(r)
-	if !ok || req == nil {
-		http.Error(w, "invalid ntfy payload", http.StatusBadRequest)
-		return
-	}
-
-	source, ok := h.requestSource(w, r, tok, "")
-	if !ok {
-		return
-	}
-
-	alert := Alert{
-		Title:    req.Title,
-		Body:     req.Message,
-		Priority: mapNtfyPriority(req.Priority.raw),
-		Source:   source,
-		URL:      req.Click,
-		Image:    req.Attach,
-	}
-	requestedTopic := r.PathValue("topic")
-	if requestedTopic == "" {
-		requestedTopic = req.Topic
-	}
-
-	if status, msg := h.dispatchAlert(r.Context(), requestedTopic, alert, tok.label); status != 0 {
-		http.Error(w, msg, status)
-		return
-	}
-
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	_ = json.NewEncoder(w).Encode(ntfyResponse{ID: "1", Event: "message"})
+	h.ingest(w, r, ingestRoute{
+		acceptNtfyAuth: true,
+		decodeErr:      "invalid ntfy payload",
+		decode: func(r *http.Request) (*ingestInput, bool) {
+			req, ok := decodeNtfyRequest(r)
+			if !ok || req == nil {
+				return nil, false
+			}
+			topic := r.PathValue("topic")
+			if topic == "" {
+				topic = req.Topic
+			}
+			return &ingestInput{
+				alert: Alert{
+					Title:    req.Title,
+					Body:     req.Message,
+					Priority: mapNtfyPriority(req.Priority.raw),
+					URL:      req.Click,
+					Image:    req.Attach,
+				},
+				topic: topic,
+				writeResponse: func(w http.ResponseWriter) {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusOK)
+					_ = json.NewEncoder(w).Encode(ntfyResponse{ID: "1", Event: "message"})
+				},
+			}, true
+		},
+	})
 }
 
 type ntfyPayload struct {
@@ -508,6 +537,25 @@ func (h *handler) requestSource(w http.ResponseWriter, r *http.Request, tok *aut
 		return "", false
 	}
 	return source, true
+}
+
+// decodeField resolves a request field, preferring the named query parameter
+// (query-unescaped), then the percent-encoded header/body value (path-unescaped),
+// then the literal fallback.
+func decodeField(r *http.Request, queryName, encoded, fallback string) (string, error) {
+	if queryName != "" {
+		q, err := queryParam(r, queryName)
+		if err != nil {
+			return "", err
+		}
+		if q != "" {
+			return q, nil
+		}
+	}
+	if encoded != "" {
+		return url.PathUnescape(encoded)
+	}
+	return fallback, nil
 }
 
 // queryParam decodes the first occurrence of name in the raw query. It parses
