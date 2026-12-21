@@ -14,7 +14,7 @@ var (
 	validLabelRe  = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,64}$`)
 )
 
-type Token struct {
+type tokenConfig struct {
 	Label   string   `json:"label"`
 	Token   string   `json:"token"`
 	Sources []string `json:"sources"`
@@ -47,7 +47,7 @@ type fileConfig struct {
 	Sources      []struct {
 		Name string `json:"name"`
 	} `json:"sources"`
-	Tokens []Token `json:"tokens"`
+	Tokens []tokenConfig `json:"tokens"`
 }
 
 func parseConfig(raw []byte) (Policy, error) {

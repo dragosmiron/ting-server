@@ -1557,23 +1557,23 @@ const validConfigJSON = `{
 
 func TestLoadConfig_ReadsConfigFileAndAppliesDefaults(t *testing.T) {
 	path := writeConfigFile(t, validConfigJSON)
-	policy, port, creds, err := loadConfig(configEnv(path, "/tmp/sa.json"))
+	cfg, err := loadConfig(configEnv(path, "/tmp/sa.json"))
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if policy.DefaultTopic != "alerts" || port != "8080" || creds != "/tmp/sa.json" {
-		t.Fatalf("unexpected config: %+v port=%q creds=%q", policy, port, creds)
+	if cfg.policy.DefaultTopic != "alerts" || cfg.port != "8080" || cfg.credsFile != "/tmp/sa.json" {
+		t.Fatalf("unexpected config: %+v", cfg)
 	}
-	if got := strings.Join(policy.Topics, ","); got != "alerts,test" {
-		t.Errorf("expected allowlist [alerts test], got %v", policy.Topics)
+	if got := strings.Join(cfg.policy.Topics, ","); got != "alerts,test" {
+		t.Errorf("expected allowlist [alerts test], got %v", cfg.policy.Topics)
 	}
-	if got := strings.Join(policy.TokenLabels(), ","); got != "neo2,backup" {
-		t.Errorf("expected token labels [neo2 backup], got %v", policy.TokenLabels())
+	if got := strings.Join(cfg.policy.TokenLabels(), ","); got != "neo2,backup" {
+		t.Errorf("expected token labels [neo2 backup], got %v", cfg.policy.TokenLabels())
 	}
 
 	// A leftover FCM_TOPIC env var is ignored: topic policy comes from JSON only.
 	env := configEnv(path, "/tmp/sa.json")
-	policy, port, _, err = loadConfig(func(k string) string {
+	cfg, err = loadConfig(func(k string) string {
 		switch k {
 		case "FCM_TOPIC":
 			return "homelab"
@@ -1586,22 +1586,22 @@ func TestLoadConfig_ReadsConfigFileAndAppliesDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if policy.DefaultTopic != "alerts" {
-		t.Errorf("expected leftover FCM_TOPIC to be ignored and JSON default_topic used, got topic=%q", policy.DefaultTopic)
+	if cfg.policy.DefaultTopic != "alerts" {
+		t.Errorf("expected leftover FCM_TOPIC to be ignored and JSON default_topic used, got topic=%q", cfg.policy.DefaultTopic)
 	}
-	if port != "9000" {
-		t.Errorf("expected PORT env override, got port=%q", port)
+	if cfg.port != "9000" {
+		t.Errorf("expected PORT env override, got port=%q", cfg.port)
 	}
 }
 
 func TestLoadConfig_RequiresEnvVars(t *testing.T) {
-	_, _, _, err := loadConfig(func(string) string { return "" })
+	_, err := loadConfig(func(string) string { return "" })
 	if err == nil || !strings.Contains(err.Error(), "TING_CONFIG") {
 		t.Fatalf("expected TING_CONFIG error, got %v", err)
 	}
 
 	path := writeConfigFile(t, validConfigJSON)
-	_, _, _, err = loadConfig(func(k string) string {
+	_, err = loadConfig(func(k string) string {
 		if k == "TING_CONFIG" {
 			return path
 		}
@@ -1615,14 +1615,14 @@ func TestLoadConfig_RequiresEnvVars(t *testing.T) {
 func TestLoadConfig_RejectsFileReadErrors(t *testing.T) {
 	t.Run("missing config file", func(t *testing.T) {
 		missing := filepath.Join(t.TempDir(), "absent.json")
-		_, _, _, err := loadConfig(configEnv(missing, "/tmp/sa.json"))
+		_, err := loadConfig(configEnv(missing, "/tmp/sa.json"))
 		if err == nil {
 			t.Fatalf("expected error for missing config file, got nil")
 		}
 	})
 
 	t.Run("unreadable config path is a directory", func(t *testing.T) {
-		_, _, _, err := loadConfig(configEnv(t.TempDir(), "/tmp/sa.json"))
+		_, err := loadConfig(configEnv(t.TempDir(), "/tmp/sa.json"))
 		if err == nil {
 			t.Fatalf("expected error for unreadable config file, got nil")
 		}
@@ -1835,9 +1835,11 @@ func TestIngest_MissingSourcePrecedesInvalidPercentEncodedTopic(t *testing.T) {
 			headers: map[string]string{"X-Gotify-Key": "tok-neo2"},
 		},
 		{
+			// /ntfy receives topic via path or JSON literal fallback (not percent-decoded
+			// by resolveRequestField), so test invalid topic syntax rather than %ZZ.
 			name:    "ntfy",
-			target:  "/ntfy?topic=%ZZ",
-			body:    `{"title":"T","message":"m","topic":"%ZZ"}`,
+			target:  "/ntfy",
+			body:    `{"title":"T","message":"m","topic":"bad/topic"}`,
 			headers: map[string]string{"Authorization": "Bearer tok-neo2", "Content-Type": "application/json"},
 		},
 	}

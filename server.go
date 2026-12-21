@@ -104,7 +104,7 @@ func (h *handler) ingest(w http.ResponseWriter, r *http.Request, route ingestRou
 	if encodedSource == "" {
 		encodedSource = in.bodySource
 	}
-	source, err := decodeField(r, "source", encodedSource, "")
+	source, err := resolveRequestField(r, "source", encodedSource, "")
 	if err != nil {
 		http.Error(w, "invalid source", http.StatusBadRequest)
 		return
@@ -134,7 +134,7 @@ func (h *handler) ingest(w http.ResponseWriter, r *http.Request, route ingestRou
 	}
 	in.alert.Source = source
 
-	topic, err := decodeField(r, route.queryTopic, in.encodedTopic, in.topic)
+	topic, err := resolveRequestField(r, route.queryTopic, in.encodedTopic, in.topic)
 	if err != nil {
 		http.Error(w, "invalid topic", http.StatusBadRequest)
 		return
@@ -145,6 +145,8 @@ func (h *handler) ingest(w http.ResponseWriter, r *http.Request, route ingestRou
 		return
 	}
 
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
 	in.writeResponse(w)
 }
 
@@ -162,8 +164,6 @@ func (h *handler) notify(w http.ResponseWriter, r *http.Request) {
 				bodySource: alert.Source,
 				topic:      alert.Topic,
 				writeResponse: func(w http.ResponseWriter) {
-					w.Header().Set("Content-Type", "application/json")
-					w.WriteHeader(http.StatusOK)
 					_, _ = w.Write([]byte(`{"status":"sent"}` + "\n"))
 				},
 			}, true
@@ -200,8 +200,6 @@ func (h *handler) gotifyMessage(w http.ResponseWriter, r *http.Request) {
 				alert:        alert,
 				encodedTopic: r.Header.Get("X-Topic"),
 				writeResponse: func(w http.ResponseWriter) {
-					w.Header().Set("Content-Type", "application/json")
-					w.WriteHeader(http.StatusOK)
 					_ = json.NewEncoder(w).Encode(gotifyResponse{
 						ID:       1,
 						AppID:    1,
@@ -271,8 +269,6 @@ func (h *handler) ntfy(w http.ResponseWriter, r *http.Request) {
 				},
 				topic: topic,
 				writeResponse: func(w http.ResponseWriter) {
-					w.Header().Set("Content-Type", "application/json")
-					w.WriteHeader(http.StatusOK)
 					_ = json.NewEncoder(w).Encode(ntfyResponse{ID: "1", Event: "message"})
 				},
 			}, true
@@ -474,10 +470,10 @@ func (h *handler) authenticate(r *http.Request, acceptGotifyKey, acceptNtfyAuth 
 	return matched, matched != nil
 }
 
-// decodeField resolves a request field, preferring the named query parameter
+// resolveRequestField resolves a request field, preferring the named query parameter
 // (query-unescaped), then the percent-encoded header/body value (path-unescaped),
 // then the literal fallback.
-func decodeField(r *http.Request, queryName, encoded, fallback string) (string, error) {
+func resolveRequestField(r *http.Request, queryName, encoded, fallback string) (string, error) {
 	if queryName != "" {
 		q, err := queryParam(r, queryName)
 		if err != nil {
@@ -499,7 +495,7 @@ func decodeField(r *http.Request, queryName, encoded, fallback string) (string, 
 // failing every parameter or being silently dropped by r.URL.Query().
 //
 // Query and header values are percent-decoded. Topics in JSON bodies and config
-// are literal, whereas Source values are percent-decoded in decodeField. A
+// are literal, whereas Source values are percent-decoded in resolveRequestField. A
 // topic containing a literal %XX therefore needs %25-doubling in a query or
 // header.
 func queryParam(r *http.Request, name string) (string, error) {

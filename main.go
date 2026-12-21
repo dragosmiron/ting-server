@@ -13,48 +13,58 @@ import (
 	"time"
 )
 
-func loadConfig(getenv func(string) string) (Policy, string, string, error) {
+type bootstrapConfig struct {
+	policy    Policy
+	port      string
+	credsFile string
+}
+
+func loadConfig(getenv func(string) string) (bootstrapConfig, error) {
 	configPath := getenv("TING_CONFIG")
 	if configPath == "" {
-		return Policy{}, "", "", errors.New("missing required environment variable: TING_CONFIG")
+		return bootstrapConfig{}, errors.New("missing required environment variable: TING_CONFIG")
 	}
 	credsFile := getenv("FIREBASE_CREDENTIALS_FILE")
 	if credsFile == "" {
-		return Policy{}, "", "", errors.New("missing required environment variable: FIREBASE_CREDENTIALS_FILE")
+		return bootstrapConfig{}, errors.New("missing required environment variable: FIREBASE_CREDENTIALS_FILE")
 	}
 
 	raw, err := os.ReadFile(configPath) // #nosec G304 -- path is the operator-configured TING_CONFIG file
 	if err != nil {
-		return Policy{}, "", "", fmt.Errorf("read TING_CONFIG %s: %w", configPath, err)
+		return bootstrapConfig{}, fmt.Errorf("read TING_CONFIG %s: %w", configPath, err)
 	}
 	policy, err := parseConfig(raw)
 	if err != nil {
-		return Policy{}, "", "", err
+		return bootstrapConfig{}, err
 	}
 
 	port := getenv("PORT")
 	if port == "" {
 		port = "8080"
 	}
-	return policy, port, credsFile, nil
+	return bootstrapConfig{
+		policy:    policy,
+		port:      port,
+		credsFile: credsFile,
+	}, nil
 }
 
 func main() {
-	policy, port, credsFile, err := loadConfig(os.Getenv)
+	cfg, err := loadConfig(os.Getenv)
 	if err != nil {
 		log.Fatalf("startup error: %v", err)
 	}
-	labels := policy.TokenLabels()
+	labels := cfg.policy.TokenLabels()
 	log.Printf("loaded %d token(s): %s", len(labels), strings.Join(labels, ", "))
 
-	sender, err := NewHTTPFCMSender(credsFile)
+	sender, err := NewHTTPFCMSender(cfg.credsFile)
 	if err != nil {
 		log.Fatalf("startup error: %v", err)
 	}
 
 	srv := &http.Server{
-		Addr:              ":" + port,
-		Handler:           NewHandler(policy, sender),
+		Addr:              ":" + cfg.port,
+		Handler:           NewHandler(cfg.policy, sender),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
 		WriteTimeout:      20 * time.Second,
@@ -67,7 +77,7 @@ func main() {
 	go runHeartbeat(ctx, sender, heartbeatTopic, serverIDFromEnv(os.Getenv), heartbeatInterval)
 
 	go func() {
-		log.Printf("ting-server listening on :%s (default_topic=%s topics=[%s])", port, policy.DefaultTopic, strings.Join(policy.Topics, ", "))
+		log.Printf("ting-server listening on :%s (default_topic=%s topics=[%s])", cfg.port, cfg.policy.DefaultTopic, strings.Join(cfg.policy.Topics, ", "))
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Fatalf("server error: %v", err)
 		}
