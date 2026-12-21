@@ -10,18 +10,11 @@ import (
 	"mime"
 	"net/http"
 	"net/url"
-	"regexp"
 	"strings"
 	"time"
 )
 
 const dispatchTimeout = 15 * time.Second
-
-type Token struct {
-	Label   string   `json:"label"`
-	Token   string   `json:"token"`
-	Sources []string `json:"sources"`
-}
 
 type Config struct {
 	Topic  string
@@ -56,18 +49,6 @@ type Alert struct {
 	Topic     string `json:"topic"`
 	DedupeKey string `json:"dedupe_key"`
 	Clear     bool   `json:"clear"`
-}
-
-var (
-	validTopicRe  = regexp.MustCompile(`^[a-zA-Z0-9-_.~%]{1,900}$`)
-	validSourceRe = regexp.MustCompile(`^[A-Za-z0-9_./-]{1,64}$`)
-	validLabelRe  = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,64}$`)
-)
-
-type authToken struct {
-	label   string
-	digest  [sha256.Size]byte
-	sources []string
 }
 
 type handler struct {

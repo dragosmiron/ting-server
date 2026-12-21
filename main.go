@@ -14,15 +14,6 @@ import (
 	"time"
 )
 
-type fileConfig struct {
-	DefaultTopic string   `json:"default_topic"`
-	Topics       []string `json:"topics"`
-	Sources      []struct {
-		Name string `json:"name"`
-	} `json:"sources"`
-	Tokens []Token `json:"tokens"`
-}
-
 func loadConfig(getenv func(string) string) (Config, string, error) {
 	configPath := getenv("TING_CONFIG")
 	if configPath == "" {
