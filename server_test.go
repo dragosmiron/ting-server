@@ -1856,3 +1856,17 @@ func TestTopicQuery_MalformedPercentEncodingReturns400(t *testing.T) {
 		})
 	}
 }
+
+func TestNotify_AcceptsCaseInsensitiveBearerScheme(t *testing.T) {
+	for _, header := range []string{"bearer tok-backup", "BeArEr tok-backup"} {
+		t.Run(header, func(t *testing.T) {
+			sender := &fakeFCMSender{}
+			h := NewHandler(testConfig(), sender)
+
+			rec := post(h, "/notify", `{"title":"Hi"}`, map[string]string{"Authorization": header})
+
+			requireStatus(t, rec, http.StatusOK)
+			requireMessages(t, sender, 1)
+		})
+	}
+}

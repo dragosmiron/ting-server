@@ -18,6 +18,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -305,5 +306,72 @@ func TestParseRSAPrivateKey(t *testing.T) {
 				t.Fatalf("unexpected parse result: got=%v err=%v", got, err)
 			}
 		})
+	}
+}
+
+func TestHTTPFCMSender_SingleFlightRefreshAndContextCancel(t *testing.T) {
+	var tokenCalls atomic.Int32
+	refreshStarted := make(chan struct{}, 1)
+	releaseRefresh := make(chan struct{})
+
+	oauthSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := tokenCalls.Add(1)
+		select {
+		case refreshStarted <- struct{}{}:
+		default:
+		}
+		<-releaseRefresh
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"access_token": fmt.Sprintf("tok-%d", n),
+			"expires_in":   3600,
+		})
+	}))
+	defer oauthSrv.Close()
+
+	fcmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"name":"projects/ting-test/messages/1"}`))
+	}))
+	defer fcmSrv.Close()
+
+	credsPath, _ := writeTestServiceAccount(t, t.TempDir(), "ting-test", oauthSrv.URL)
+	sender, err := NewHTTPFCMSender(credsPath)
+	if err != nil {
+		t.Fatalf("NewHTTPFCMSender: %v", err)
+	}
+	sender.fcmBaseURL = fcmSrv.URL
+
+	msg := FCMMessage{Topic: "alerts", Data: map[string]string{"title": "T"}, Android: AndroidConfig{Priority: "high"}}
+
+	var wg sync.WaitGroup
+	errs := make([]error, 2)
+	for i := range 2 {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			errs[idx] = sender.Send(context.Background(), msg)
+		}(i)
+	}
+
+	<-refreshStarted
+
+	cancelCtx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	cancelErr := sender.Send(cancelCtx, msg)
+	if cancelErr == nil || !strings.Contains(cancelErr.Error(), context.DeadlineExceeded.Error()) {
+		t.Fatalf("expected cancelled caller to return deadline exceeded, got %v", cancelErr)
+	}
+
+	close(releaseRefresh)
+	wg.Wait()
+
+	for i, err := range errs {
+		if err != nil {
+			t.Errorf("concurrent caller %d failed: %v", i, err)
+		}
+	}
+	if got := tokenCalls.Load(); got != 1 {
+		t.Errorf("expected single coalesced token refresh, got %d", got)
 	}
 }

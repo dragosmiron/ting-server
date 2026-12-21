@@ -47,6 +47,13 @@ type HTTPFCMSender struct {
 	mu          sync.Mutex
 	accessToken string
 	tokenExpiry time.Time
+	refreshing  *tokenRefreshCall
+}
+
+type tokenRefreshCall struct {
+	done  chan struct{}
+	token string
+	err   error
 }
 
 func NewHTTPFCMSender(credentialsPath string) (*HTTPFCMSender, error) {
@@ -146,16 +153,45 @@ func (s *HTTPFCMSender) invalidateToken(failedToken string) {
 
 func (s *HTTPFCMSender) getToken(ctx context.Context) (string, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	now := s.now()
 	if s.accessToken != "" && now.Add(60*time.Second).Before(s.tokenExpiry) {
-		return s.accessToken, nil
+		token := s.accessToken
+		s.mu.Unlock()
+		return token, nil
 	}
 
+	call := s.refreshing
+	if call == nil {
+		call = &tokenRefreshCall{done: make(chan struct{})}
+		s.refreshing = call
+		go func() {
+			token, expiry, err := s.fetchToken(context.WithoutCancel(ctx), now)
+			s.mu.Lock()
+			if err == nil {
+				s.accessToken = token
+				s.tokenExpiry = expiry
+			}
+			call.token = token
+			call.err = err
+			s.refreshing = nil
+			close(call.done)
+			s.mu.Unlock()
+		}()
+	}
+	s.mu.Unlock()
+
+	select {
+	case <-call.done:
+		return call.token, call.err
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
+}
+
+func (s *HTTPFCMSender) fetchToken(ctx context.Context, now time.Time) (string, time.Time, error) {
 	jwt, err := s.signJWT(now)
 	if err != nil {
-		return "", err
+		return "", time.Time{}, err
 	}
 
 	form := url.Values{
@@ -164,19 +200,19 @@ func (s *HTTPFCMSender) getToken(ctx context.Context) (string, error) {
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.tokenURI, strings.NewReader(form.Encode())) //nolint:gosec // tokenURI comes from operator's service account JSON
 	if err != nil {
-		return "", err
+		return "", time.Time{}, err
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 
 	resp, err := s.httpClient.Do(req) //nolint:gosec // tokenURI comes from operator's service account JSON
 	if err != nil {
-		return "", err
+		return "", time.Time{}, err
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 16384))
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", fmt.Errorf("token endpoint returned %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+		return "", time.Time{}, fmt.Errorf("token endpoint returned %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
 	}
 
 	var tokResp struct {
@@ -184,19 +220,17 @@ func (s *HTTPFCMSender) getToken(ctx context.Context) (string, error) {
 		ExpiresIn   int64  `json:"expires_in"`
 	}
 	if err := json.Unmarshal(raw, &tokResp); err != nil {
-		return "", fmt.Errorf("decode token response: %w", err)
+		return "", time.Time{}, fmt.Errorf("decode token response: %w", err)
 	}
 	if tokResp.AccessToken == "" {
-		return "", errors.New("token response missing access_token")
+		return "", time.Time{}, errors.New("token response missing access_token")
 	}
 
 	expiresIn := tokResp.ExpiresIn
 	if expiresIn <= 0 {
 		expiresIn = 3600
 	}
-	s.accessToken = tokResp.AccessToken
-	s.tokenExpiry = now.Add(time.Duration(expiresIn) * time.Second)
-	return s.accessToken, nil
+	return tokResp.AccessToken, now.Add(time.Duration(expiresIn) * time.Second), nil
 }
 
 func (s *HTTPFCMSender) signJWT(now time.Time) (string, error) {

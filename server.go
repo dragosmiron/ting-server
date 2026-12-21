@@ -470,8 +470,8 @@ func (h *handler) authenticate(r *http.Request, acceptGotifyKey, acceptNtfyAuth 
 }
 
 func presentedToken(r *http.Request, acceptGotifyKey, acceptNtfyAuth bool) string {
-	if auth := r.Header.Get("Authorization"); strings.HasPrefix(auth, "Bearer ") {
-		return strings.TrimPrefix(auth, "Bearer ")
+	if auth := r.Header.Get("Authorization"); len(auth) > 7 && strings.EqualFold(auth[:7], "Bearer ") {
+		return auth[7:]
 	}
 	if acceptGotifyKey {
 		if v := r.Header.Get("X-Gotify-Key"); v != "" {
@@ -506,9 +506,10 @@ func (h *handler) requestSource(w http.ResponseWriter, r *http.Request, tok *aut
 // percent-escape in one parameter is reported for that parameter rather than
 // failing every parameter or being silently dropped by r.URL.Query().
 //
-// Query and header values are percent-decoded; JSON body and config topic
-// names are literal, matching how Source is resolved. A topic whose name
-// contains a literal %XX therefore needs %25-doubling in a query or header.
+// Query and header values are percent-decoded. Topics in JSON bodies and config
+// are literal, whereas Source values are percent-decoded in resolveSource (see
+// its doc comment). A topic containing a literal %XX therefore needs
+// %25-doubling in a query or header.
 func queryParam(r *http.Request, name string) (string, error) {
 	for _, pair := range strings.Split(r.URL.RawQuery, "&") {
 		if pair == "" {
