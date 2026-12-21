@@ -492,7 +492,16 @@ func (h *handler) dispatchAlert(ctx context.Context, topic string, alert Alert, 
 }
 
 func (h *handler) authenticate(r *http.Request, acceptGotifyKey, acceptNtfyAuth bool) (*authToken, bool) {
-	presented := presentedToken(r, acceptGotifyKey, acceptNtfyAuth)
+	var presented string
+	if auth := r.Header.Get("Authorization"); len(auth) > 7 && strings.EqualFold(auth[:7], "Bearer ") {
+		presented = auth[7:]
+	} else if acceptGotifyKey && r.Header.Get("X-Gotify-Key") != "" {
+		presented = r.Header.Get("X-Gotify-Key")
+	} else if acceptNtfyAuth && r.URL.Query().Get("auth") != "" {
+		presented = r.URL.Query().Get("auth")
+	} else {
+		presented = r.URL.Query().Get("token")
+	}
 	if presented == "" {
 		return nil, false
 	}
@@ -505,38 +514,6 @@ func (h *handler) authenticate(r *http.Request, acceptGotifyKey, acceptNtfyAuth 
 		}
 	}
 	return matched, matched != nil
-}
-
-func presentedToken(r *http.Request, acceptGotifyKey, acceptNtfyAuth bool) string {
-	if auth := r.Header.Get("Authorization"); len(auth) > 7 && strings.EqualFold(auth[:7], "Bearer ") {
-		return auth[7:]
-	}
-	if acceptGotifyKey {
-		if v := r.Header.Get("X-Gotify-Key"); v != "" {
-			return v
-		}
-	}
-	if acceptNtfyAuth {
-		if v := r.URL.Query().Get("auth"); v != "" {
-			return v
-		}
-	}
-	return r.URL.Query().Get("token")
-}
-
-// requestSource resolves the request Source for tok or writes the HTTP error.
-func (h *handler) requestSource(w http.ResponseWriter, r *http.Request, tok *authToken, bodySource string) (string, bool) {
-	querySource, err := queryParam(r, "source")
-	if err != nil {
-		http.Error(w, "invalid source", http.StatusBadRequest)
-		return "", false
-	}
-	source, status, msg := resolveSource(tok, querySource, r.Header.Get("X-Source"), bodySource)
-	if status != 0 {
-		http.Error(w, msg, status)
-		return "", false
-	}
-	return source, true
 }
 
 // decodeField resolves a request field, preferring the named query parameter
@@ -564,9 +541,9 @@ func decodeField(r *http.Request, queryName, encoded, fallback string) (string, 
 // failing every parameter or being silently dropped by r.URL.Query().
 //
 // Query and header values are percent-decoded. Topics in JSON bodies and config
-// are literal, whereas Source values are percent-decoded in resolveSource (see
-// its doc comment). A topic containing a literal %XX therefore needs
-// %25-doubling in a query or header.
+// are literal, whereas Source values are percent-decoded in decodeField. A
+// topic containing a literal %XX therefore needs %25-doubling in a query or
+// header.
 func queryParam(r *http.Request, name string) (string, error) {
 	for _, pair := range strings.Split(r.URL.RawQuery, "&") {
 		if pair == "" {
@@ -587,41 +564,6 @@ func queryParam(r *http.Request, name string) (string, error) {
 		return value, nil
 	}
 	return "", nil
-}
-
-// resolveSource picks the request's Source, preferring the already-decoded query value over
-// the percent-encoded header over the percent-encoded body, then the token's only linked Source.
-// It authorizes the result against the token's linked Sources; 0 means accepted.
-func resolveSource(tok *authToken, queryValue, headerValue, bodyValue string) (string, int, string) {
-	source := queryValue
-	if source == "" {
-		encoded := headerValue
-		if encoded == "" {
-			encoded = bodyValue
-		}
-		if encoded != "" {
-			decoded, err := url.PathUnescape(encoded)
-			if err != nil {
-				return "", http.StatusBadRequest, "invalid source"
-			}
-			source = decoded
-		}
-	}
-	if source == "" {
-		if len(tok.sources) == 1 {
-			return tok.sources[0], 0, ""
-		}
-		return "", http.StatusBadRequest, "missing source"
-	}
-	if !validSourceRe.MatchString(source) {
-		return "", http.StatusBadRequest, "invalid source"
-	}
-	for _, s := range tok.sources {
-		if s == source {
-			return source, 0, ""
-		}
-	}
-	return "", http.StatusForbidden, "source not allowed"
 }
 
 func fitDataLimit(data map[string]string, maxBytes int) bool {
