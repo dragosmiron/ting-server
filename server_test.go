@@ -1845,7 +1845,7 @@ func TestIngest_MissingSourcePrecedesInvalidPercentEncodedTopic(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			sender := &fakeFCMSender{}
-			h := NewHandler(testConfig(), sender)
+			h := NewHandler(testPolicy(), sender)
 
 			rec := request(h, http.MethodPost, tc.target, tc.body, tc.headers)
 
