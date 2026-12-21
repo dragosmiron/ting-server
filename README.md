@@ -185,7 +185,7 @@ alerting:
 
 ## Heartbeat & Watchdog
 
-`ting-server` automatically sends a silent heartbeat to `default_topic` every **12 hours** using `priority: "info"` and `android.priority: "normal"`. Because `info` messages do not display a notification, `normal` FCM priority avoids consuming Android's high-priority budget and prevents FCM deprioritization of real alerts.
+`ting-server` automatically sends a silent heartbeat to the dedicated hidden topic `ting_heartbeat` on startup and every **12 hours** using `priority: "info"` and `android.priority: "normal"`. Because `info` messages do not display a notification, `normal` FCM priority avoids consuming Android's high-priority budget and prevents FCM deprioritization of real alerts. `ting-app` subscribes to `ting_heartbeat` automatically regardless of which user topics are configured.
 
 Each heartbeat payload carries a dedicated **`server_id`** field (configured via the optional `TING_SERVER_ID` environment variable, defaulting to `"ting-server"`) and omits `label`, keeping `label` strictly reserved for caller Token Labels:
 

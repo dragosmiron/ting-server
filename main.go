@@ -152,7 +152,7 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	go runHeartbeat(ctx, sender, cfg.Topic, serverIDFromEnv(os.Getenv), heartbeatInterval)
+	go runHeartbeat(ctx, sender, heartbeatTopic, serverIDFromEnv(os.Getenv), heartbeatInterval)
 
 	go func() {
 		log.Printf("ting-server listening on :%s (default_topic=%s topics=[%s])", cfg.Port, cfg.Topic, strings.Join(cfg.Topics, ", "))
@@ -172,6 +172,7 @@ func main() {
 const (
 	heartbeatInterval = 12 * time.Hour
 	heartbeatSource   = "ting-server/heartbeat"
+	heartbeatTopic    = "ting_heartbeat"
 	defaultServerID   = "ting-server"
 )
 
