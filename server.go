@@ -10,6 +10,7 @@ import (
 	"mime"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 )
@@ -47,6 +48,7 @@ type handler struct {
 	topic         string
 	allowedTopics map[string]bool
 	tokens        []authToken
+	triggers      map[string]compiledTrigger
 }
 
 func NewHandler(policy Policy, sender FCMSender) http.Handler {
@@ -55,6 +57,7 @@ func NewHandler(policy Policy, sender FCMSender) http.Handler {
 		topic:         policy.DefaultTopic,
 		allowedTopics: policy.allowedTopics,
 		tokens:        policy.tokens,
+		triggers:      policy.triggers,
 	}
 
 	mux := http.NewServeMux()
@@ -68,6 +71,7 @@ func NewHandler(policy Policy, sender FCMSender) http.Handler {
 	mux.HandleFunc("PUT /ntfy", h.ntfy)
 	mux.HandleFunc("POST /ntfy/{topic}", h.ntfy)
 	mux.HandleFunc("PUT /ntfy/{topic}", h.ntfy)
+	mux.HandleFunc("POST /trigger/{id}", h.trigger)
 	return mux
 }
 
@@ -120,14 +124,7 @@ func (h *handler) ingest(w http.ResponseWriter, r *http.Request, route ingestRou
 			http.Error(w, "invalid source", http.StatusBadRequest)
 			return
 		}
-		allowed := false
-		for _, s := range tok.sources {
-			if s == source {
-				allowed = true
-				break
-			}
-		}
-		if !allowed {
+		if !slices.Contains(tok.sources, source) {
 			http.Error(w, "source not allowed", http.StatusForbidden)
 			return
 		}
@@ -400,9 +397,7 @@ func (h *handler) dispatchAlert(ctx context.Context, topic string, alert Alert, 
 	if alert.Priority == "" {
 		alert.Priority = "normal"
 	}
-	switch alert.Priority {
-	case "info", "low", "normal", "high", "urgent":
-	default:
+	if !isValidPriority(alert.Priority) {
 		return http.StatusBadRequest, "invalid priority"
 	}
 

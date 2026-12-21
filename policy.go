@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"regexp"
 )
 
@@ -26,11 +27,30 @@ type authToken struct {
 	sources []string
 }
 
+type tmplSeg struct {
+	literal bool
+	text    string
+}
+
+type compiledTrigger struct {
+	ID        string
+	Source    string
+	Topic     string
+	Priority  string
+	Title     []tmplSeg
+	Body      []tmplSeg
+	URL       []tmplSeg
+	Image     []tmplSeg
+	DedupeKey []tmplSeg
+	HasDedupe bool
+}
+
 type Policy struct {
 	DefaultTopic  string
 	Topics        []string
 	allowedTopics map[string]bool
 	tokens        []authToken
+	triggers      map[string]compiledTrigger
 }
 
 func (p Policy) TokenLabels() []string {
@@ -41,13 +61,36 @@ func (p Policy) TokenLabels() []string {
 	return labels
 }
 
+type triggerConfig struct {
+	ID        string `json:"id"`
+	Title     string `json:"title"`
+	Body      string `json:"body"`
+	Priority  string `json:"priority"`
+	Source    string `json:"source"`
+	Topic     string `json:"topic"`
+	URL       string `json:"url"`
+	Image     string `json:"image"`
+	DedupeKey string `json:"dedupe_key"`
+	Clear     *bool  `json:"clear"`
+}
+
 type fileConfig struct {
 	DefaultTopic string   `json:"default_topic"`
 	Topics       []string `json:"topics"`
 	Sources      []struct {
 		Name string `json:"name"`
 	} `json:"sources"`
-	Tokens []tokenConfig `json:"tokens"`
+	Tokens   []tokenConfig   `json:"tokens"`
+	Triggers []triggerConfig `json:"triggers"`
+}
+
+func isValidPriority(p string) bool {
+	switch p {
+	case "info", "low", "normal", "high", "urgent":
+		return true
+	default:
+		return false
+	}
 }
 
 func parseConfig(raw []byte) (Policy, error) {
@@ -129,10 +172,100 @@ func parseConfig(raw []byte) (Policy, error) {
 		return Policy{}, fmt.Errorf("default_topic %q is not in the topics allowlist", defaultTopic)
 	}
 
+	// Count tokens linked to each source (for orphaned-source warning).
+	linkedCount := make(map[string]int, len(registry))
+	for _, t := range tokens {
+		for _, s := range t.sources {
+			linkedCount[s]++
+		}
+	}
+
+	// Parse and validate triggers.
+	triggers := make(map[string]compiledTrigger, len(parsed.Triggers))
+	seenTriggers := make(map[string]bool, len(parsed.Triggers))
+	for _, tc := range parsed.Triggers {
+		if !validLabelRe.MatchString(tc.ID) || tc.ID == "." || tc.ID == ".." {
+			return Policy{}, fmt.Errorf("invalid trigger id %q", tc.ID)
+		}
+		if seenTriggers[tc.ID] {
+			return Policy{}, fmt.Errorf("duplicate trigger id %q", tc.ID)
+		}
+		seenTriggers[tc.ID] = true
+
+		if tc.Title == "" {
+			return Policy{}, fmt.Errorf("trigger %q missing title", tc.ID)
+		}
+		if tc.Clear != nil {
+			return Policy{}, fmt.Errorf("trigger %q must not declare clear", tc.ID)
+		}
+
+		prio := tc.Priority
+		if prio == "" {
+			prio = "normal"
+		}
+		if !isValidPriority(prio) {
+			return Policy{}, fmt.Errorf("invalid priority for trigger %q: %q", tc.ID, tc.Priority)
+		}
+
+		topic := tc.Topic
+		if topic == "" {
+			topic = defaultTopic
+		}
+		if !allowedTopics[topic] {
+			return Policy{}, fmt.Errorf("unknown topic for trigger %q: %q", tc.ID, tc.Topic)
+		}
+
+		source := tc.Source
+		if source != "" {
+			if !registry[source] {
+				return Policy{}, fmt.Errorf("unknown source for trigger %q: %q", tc.ID, source)
+			}
+			if linkedCount[source] == 0 {
+				log.Printf("warning: trigger %q declares source %q which has no linked tokens", tc.ID, source)
+			}
+		}
+
+		titleSegs, err := compileTemplate(tc.Title)
+		if err != nil {
+			return Policy{}, fmt.Errorf("invalid template in trigger %q title: %w", tc.ID, err)
+		}
+		bodySegs, err := compileTemplate(tc.Body)
+		if err != nil {
+			return Policy{}, fmt.Errorf("invalid template in trigger %q body: %w", tc.ID, err)
+		}
+		urlSegs, err := compileTemplate(tc.URL)
+		if err != nil {
+			return Policy{}, fmt.Errorf("invalid template in trigger %q url: %w", tc.ID, err)
+		}
+		imageSegs, err := compileTemplate(tc.Image)
+		if err != nil {
+			return Policy{}, fmt.Errorf("invalid template in trigger %q image: %w", tc.ID, err)
+		}
+		dedupeSegs, err := compileTemplate(tc.DedupeKey)
+		if err != nil {
+			return Policy{}, fmt.Errorf("invalid template in trigger %q dedupe_key: %w", tc.ID, err)
+		}
+		hasDedupe := tc.DedupeKey != ""
+
+		triggers[tc.ID] = compiledTrigger{
+			ID:        tc.ID,
+			Source:    source,
+			Topic:     topic,
+			Priority:  prio,
+			Title:     titleSegs,
+			Body:      bodySegs,
+			URL:       urlSegs,
+			Image:     imageSegs,
+			DedupeKey: dedupeSegs,
+			HasDedupe: hasDedupe,
+		}
+	}
+
 	return Policy{
 		DefaultTopic:  defaultTopic,
 		Topics:        parsed.Topics,
 		allowedTopics: allowedTopics,
 		tokens:        tokens,
+		triggers:      triggers,
 	}, nil
 }
