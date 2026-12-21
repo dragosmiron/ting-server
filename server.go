@@ -44,20 +44,14 @@ type Alert struct {
 }
 
 type handler struct {
-	sender        FCMSender
-	topic         string
-	allowedTopics map[string]bool
-	tokens        []authToken
-	triggers      map[string]compiledTrigger
+	sender FCMSender
+	policy Policy
 }
 
 func NewHandler(policy Policy, sender FCMSender) http.Handler {
 	h := &handler{
-		sender:        sender,
-		topic:         policy.DefaultTopic,
-		allowedTopics: policy.allowedTopics,
-		tokens:        policy.tokens,
-		triggers:      policy.triggers,
+		sender: sender,
+		policy: policy,
 	}
 
 	mux := http.NewServeMux()
@@ -113,21 +107,14 @@ func (h *handler) ingest(w http.ResponseWriter, r *http.Request, route ingestRou
 		http.Error(w, "invalid source", http.StatusBadRequest)
 		return
 	}
-	if source == "" {
-		if len(tok.sources) != 1 {
-			http.Error(w, "missing source", http.StatusBadRequest)
-			return
-		}
-		source = tok.sources[0]
-	} else {
-		if !validSourceRe.MatchString(source) {
-			http.Error(w, "invalid source", http.StatusBadRequest)
-			return
-		}
-		if !slices.Contains(tok.sources, source) {
-			http.Error(w, "source not allowed", http.StatusForbidden)
-			return
-		}
+	if source != "" && !validSourceRe.MatchString(source) {
+		http.Error(w, "invalid source", http.StatusBadRequest)
+		return
+	}
+	source, status, msg := resolveTokenSource(tok, source)
+	if status != 0 {
+		http.Error(w, msg, status)
+		return
 	}
 	in.alert.Source = source
 
@@ -385,12 +372,12 @@ func mapGotifyPriority(p *int) string {
 
 func (h *handler) dispatchAlert(ctx context.Context, topic string, alert Alert, label string) (int, string) {
 	if topic == "" {
-		topic = h.topic
+		topic = h.policy.DefaultTopic
 	}
 	if !validTopicRe.MatchString(topic) {
 		return http.StatusBadRequest, "invalid topic"
 	}
-	if !h.allowedTopics[topic] {
+	if !h.policy.allowedTopics[topic] {
 		return http.StatusForbidden, "topic not allowed"
 	}
 
@@ -440,6 +427,19 @@ func (h *handler) dispatchAlert(ctx context.Context, topic string, alert Alert, 
 	return 0, ""
 }
 
+func resolveTokenSource(tok *authToken, declared string) (string, int, string) {
+	if declared == "" {
+		if len(tok.sources) != 1 {
+			return "", http.StatusBadRequest, "missing source"
+		}
+		return tok.sources[0], 0, ""
+	}
+	if !slices.Contains(tok.sources, declared) {
+		return "", http.StatusForbidden, "source not allowed"
+	}
+	return declared, 0, ""
+}
+
 func (h *handler) authenticate(r *http.Request, acceptGotifyKey, acceptNtfyAuth bool) (*authToken, bool) {
 	var presented string
 	if auth := r.Header.Get("Authorization"); len(auth) > 7 && strings.EqualFold(auth[:7], "Bearer ") {
@@ -456,10 +456,10 @@ func (h *handler) authenticate(r *http.Request, acceptGotifyKey, acceptNtfyAuth 
 	}
 	digest := sha256.Sum256([]byte(presented))
 	var matched *authToken
-	for i := range h.tokens {
+	for i := range h.policy.tokens {
 		// Compare against every configured token so neither match nor length leaks via timing.
-		if subtle.ConstantTimeCompare(digest[:], h.tokens[i].digest[:]) == 1 {
-			matched = &h.tokens[i]
+		if subtle.ConstantTimeCompare(digest[:], h.policy.tokens[i].digest[:]) == 1 {
+			matched = &h.policy.tokens[i]
 		}
 	}
 	return matched, matched != nil

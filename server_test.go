@@ -1981,9 +1981,11 @@ func (b *blockingFCMSender) Send(ctx context.Context, _ FCMMessage) error {
 func TestDispatchAlert_AppliesDeadlineWithinWriteTimeoutAndReturns502(t *testing.T) {
 	sender := &blockingFCMSender{}
 	h := &handler{
-		sender:        sender,
-		topic:         "alerts",
-		allowedTopics: map[string]bool{"alerts": true},
+		sender: sender,
+		policy: Policy{
+			DefaultTopic:  "alerts",
+			allowedTopics: map[string]bool{"alerts": true},
+		},
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
@@ -2006,9 +2008,11 @@ func TestDispatchAlert_AppliesDeadlineWithinWriteTimeoutAndReturns502(t *testing
 	// Also verify parent without a deadline still receives dispatchTimeout.
 	noDeadlineSender := &blockingFCMSender{}
 	h2 := &handler{
-		sender:        noDeadlineSender,
-		topic:         "alerts",
-		allowedTopics: map[string]bool{"alerts": true},
+		sender: noDeadlineSender,
+		policy: Policy{
+			DefaultTopic:  "alerts",
+			allowedTopics: map[string]bool{"alerts": true},
+		},
 	}
 	pCtx, pCancel := context.WithCancel(context.Background())
 	go func() {

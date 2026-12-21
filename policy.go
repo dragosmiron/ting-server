@@ -225,40 +225,33 @@ func parseConfig(raw []byte) (Policy, error) {
 			}
 		}
 
-		titleSegs, err := compileTemplate(tc.Title)
-		if err != nil {
-			return Policy{}, fmt.Errorf("invalid template in trigger %q title: %w", tc.ID, err)
-		}
-		bodySegs, err := compileTemplate(tc.Body)
-		if err != nil {
-			return Policy{}, fmt.Errorf("invalid template in trigger %q body: %w", tc.ID, err)
-		}
-		urlSegs, err := compileTemplate(tc.URL)
-		if err != nil {
-			return Policy{}, fmt.Errorf("invalid template in trigger %q url: %w", tc.ID, err)
-		}
-		imageSegs, err := compileTemplate(tc.Image)
-		if err != nil {
-			return Policy{}, fmt.Errorf("invalid template in trigger %q image: %w", tc.ID, err)
-		}
-		dedupeSegs, err := compileTemplate(tc.DedupeKey)
-		if err != nil {
-			return Policy{}, fmt.Errorf("invalid template in trigger %q dedupe_key: %w", tc.ID, err)
-		}
-		hasDedupe := tc.DedupeKey != ""
-
-		triggers[tc.ID] = compiledTrigger{
+		trig := compiledTrigger{
 			ID:        tc.ID,
 			Source:    source,
 			Topic:     topic,
 			Priority:  prio,
-			Title:     titleSegs,
-			Body:      bodySegs,
-			URL:       urlSegs,
-			Image:     imageSegs,
-			DedupeKey: dedupeSegs,
-			HasDedupe: hasDedupe,
+			HasDedupe: tc.DedupeKey != "",
 		}
+		fields := []struct {
+			name string
+			raw  string
+			dst  *[]tmplSeg
+		}{
+			{"title", tc.Title, &trig.Title},
+			{"body", tc.Body, &trig.Body},
+			{"url", tc.URL, &trig.URL},
+			{"image", tc.Image, &trig.Image},
+			{"dedupe_key", tc.DedupeKey, &trig.DedupeKey},
+		}
+		for _, f := range fields {
+			segs, err := compileTemplate(f.raw)
+			if err != nil {
+				return Policy{}, fmt.Errorf("invalid template in trigger %q %s: %w", tc.ID, f.name, err)
+			}
+			*f.dst = segs
+		}
+
+		triggers[tc.ID] = trig
 	}
 
 	return Policy{

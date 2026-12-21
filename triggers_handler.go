@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
-	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -23,26 +22,16 @@ func (h *handler) trigger(w http.ResponseWriter, r *http.Request) {
 	}
 
 	id := r.PathValue("id")
-	trig, ok := h.triggers[id]
+	trig, ok := h.policy.triggers[id]
 	if !ok {
 		http.Error(w, "trigger not found", http.StatusNotFound)
 		return
 	}
 
-	// Source resolution.
-	var source string
-	if trig.Source != "" {
-		if !slices.Contains(tok.sources, trig.Source) {
-			http.Error(w, "source not allowed", http.StatusForbidden)
-			return
-		}
-		source = trig.Source
-	} else {
-		if len(tok.sources) != 1 {
-			http.Error(w, "missing source", http.StatusBadRequest)
-			return
-		}
-		source = tok.sources[0]
+	source, status, msg := resolveTokenSource(tok, trig.Source)
+	if status != 0 {
+		http.Error(w, msg, status)
+		return
 	}
 
 	// Decode body.
@@ -138,7 +127,7 @@ func (h *handler) trigger(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	status, msg := h.dispatchAlert(r.Context(), trig.Topic, alert, tok.label)
+	status, msg = h.dispatchAlert(r.Context(), trig.Topic, alert, tok.label)
 	if status != 0 {
 		http.Error(w, msg, status)
 		return
