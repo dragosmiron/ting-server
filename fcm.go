@@ -137,7 +137,10 @@ func (s *HTTPFCMSender) postFCM(ctx context.Context, token string, payload []byt
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	if err != nil {
+		return 0, nil, fmt.Errorf("read fcm response: %w", err)
+	}
 	return resp.StatusCode, body, nil
 }
 
@@ -209,7 +212,10 @@ func (s *HTTPFCMSender) fetchToken(ctx context.Context, now time.Time) (string, 
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 16384))
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 16384))
+	if err != nil {
+		return "", time.Time{}, fmt.Errorf("read token response: %w", err)
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return "", time.Time{}, fmt.Errorf("token endpoint returned %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
 	}

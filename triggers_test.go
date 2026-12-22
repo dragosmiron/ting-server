@@ -3,7 +3,7 @@ package main
 import (
 	"bytes"
 	"errors"
-	"log"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -61,9 +61,9 @@ func TestParseConfig_TriggersValid(t *testing.T) {
 
 func TestParseConfig_TriggersOrphanedSourceWarnsAndStarts(t *testing.T) {
 	var buf bytes.Buffer
-	origOut := log.Writer()
-	log.SetOutput(&buf)
-	defer log.SetOutput(origOut)
+	orig := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
+	defer slog.SetDefault(orig)
 
 	_ = triggerTestPolicy(t, `[{"id": "orphan.job", "title": "Orphan", "source": "orphan"}]`)
 

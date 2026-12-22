@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
+	"log/slog"
 	"regexp"
 )
 
@@ -224,7 +224,7 @@ func parseConfig(raw []byte) (Policy, error) {
 				return Policy{}, fmt.Errorf("unknown source for trigger %q: %q", tc.ID, source)
 			}
 			if linkedCount[source] == 0 {
-				log.Printf("warning: trigger %q declares source %q which has no linked tokens", tc.ID, source)
+				slog.Warn("trigger declares source with no linked tokens", "trigger", tc.ID, "source", source)
 			}
 		}
 

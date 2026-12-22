@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log"
+	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
@@ -59,14 +59,16 @@ func main() {
 
 	cfg, err := loadConfig(os.Getenv)
 	if err != nil {
-		log.Fatalf("startup error: %v", err)
+		slog.Error("startup error", "err", err)
+		os.Exit(1)
 	}
 	labels := cfg.policy.TokenLabels()
-	log.Printf("loaded %d token(s): %s", len(labels), strings.Join(labels, ", "))
+	slog.Info("loaded tokens", "count", len(labels), "labels", strings.Join(labels, ", "))
 
 	sender, err := NewHTTPFCMSender(cfg.credsFile)
 	if err != nil {
-		log.Fatalf("startup error: %v", err)
+		slog.Error("startup error", "err", err)
+		os.Exit(1)
 	}
 
 	srv := &http.Server{
@@ -84,9 +86,10 @@ func main() {
 	go runHeartbeat(ctx, sender, heartbeatTopic, serverIDFromEnv(os.Getenv), heartbeatInterval)
 
 	go func() {
-		log.Printf("ting-server %s listening on :%s (default_topic=%s topics=[%s])", version, cfg.port, cfg.policy.DefaultTopic, strings.Join(cfg.policy.Topics, ", "))
+		slog.Info("listening", "version", version, "port", cfg.port, "default_topic", cfg.policy.DefaultTopic, "topics", strings.Join(cfg.policy.Topics, ", "))
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			log.Fatalf("server error: %v", err)
+			slog.Error("server error", "err", err)
+			os.Exit(1)
 		}
 	}()
 
@@ -128,7 +131,7 @@ func runHeartbeat(ctx context.Context, sender FCMSender, topic, serverID string,
 			Android: AndroidConfig{Priority: "normal"},
 		}
 		if err := sender.Send(ctx, msg); err != nil && !errors.Is(err, context.Canceled) {
-			log.Printf("send heartbeat failed (server_id=%s): %v", serverID, err)
+			slog.Error("send heartbeat failed", "server_id", serverID, "err", err)
 		}
 	}
 

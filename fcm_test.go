@@ -13,6 +13,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -58,20 +59,24 @@ func verifyJWT(t *testing.T, jwt string, pub *rsa.PublicKey, expectedAud string)
 	t.Helper()
 	parts := strings.Split(jwt, ".")
 	if len(parts) != 3 {
-		t.Fatalf("expected 3 JWT parts, got %d", len(parts))
+		t.Errorf("expected 3 JWT parts, got %d", len(parts))
+		return
 	}
 	sig, err := base64.RawURLEncoding.DecodeString(parts[2])
 	if err != nil {
-		t.Fatalf("decode jwt signature: %v", err)
+		t.Errorf("decode jwt signature: %v", err)
+		return
 	}
 	h := sha256.Sum256([]byte(parts[0] + "." + parts[1]))
 	if err := rsa.VerifyPKCS1v15(pub, crypto.SHA256, h[:], sig); err != nil {
-		t.Fatalf("invalid jwt signature: %v", err)
+		t.Errorf("invalid jwt signature: %v", err)
+		return
 	}
 
 	claimsJSON, err := base64.RawURLEncoding.DecodeString(parts[1])
 	if err != nil {
-		t.Fatalf("decode claims: %v", err)
+		t.Errorf("decode claims: %v", err)
+		return
 	}
 	var claims struct {
 		Iss   string `json:"iss"`
@@ -79,7 +84,8 @@ func verifyJWT(t *testing.T, jwt string, pub *rsa.PublicKey, expectedAud string)
 		Aud   string `json:"aud"`
 	}
 	if err := json.Unmarshal(claimsJSON, &claims); err != nil {
-		t.Fatalf("unmarshal claims: %v", err)
+		t.Errorf("unmarshal claims: %v", err)
+		return
 	}
 	if claims.Aud != expectedAud {
 		t.Errorf("expected aud %q, got %q", expectedAud, claims.Aud)
@@ -105,10 +111,14 @@ func TestHTTPFCMSender_OAuth2TokenCachingRefreshAndSend(t *testing.T) {
 	oauthSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		n := tokenCalls.Add(1)
 		if err := r.ParseForm(); err != nil {
-			t.Fatalf("parse form: %v", err)
+			t.Errorf("parse form: %v", err)
+			http.Error(w, "bad form", http.StatusBadRequest)
+			return
 		}
 		if got := r.Form.Get("grant_type"); got != "urn:ietf:params:oauth:grant-type:jwt-bearer" {
-			t.Fatalf("unexpected grant_type %q", got)
+			t.Errorf("unexpected grant_type %q", got)
+			http.Error(w, "bad grant_type", http.StatusBadRequest)
+			return
 		}
 		verifyJWT(t, r.Form.Get("assertion"), pubKey, oauthURL)
 
@@ -127,7 +137,9 @@ func TestHTTPFCMSender_OAuth2TokenCachingRefreshAndSend(t *testing.T) {
 		lastAuthHeader = r.Header.Get("Authorization")
 		lastPath = r.URL.Path
 		if err := json.NewDecoder(r.Body).Decode(&lastBody); err != nil {
-			t.Fatalf("decode fcm body: %v", err)
+			t.Errorf("decode fcm body: %v", err)
+			http.Error(w, "bad body", http.StatusBadRequest)
+			return
 		}
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte(`{"name":"projects/ting-test/messages/1"}`))
@@ -373,5 +385,110 @@ func TestHTTPFCMSender_SingleFlightRefreshAndContextCancel(t *testing.T) {
 	}
 	if got := tokenCalls.Load(); got != 1 {
 		t.Errorf("expected single coalesced token refresh, got %d", got)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestHTTPFCMSender_FetchTokenCases(t *testing.T) {
+	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	credsPath, _ := writeTestServiceAccount(t, t.TempDir(), "ting-test", "https://oauth.example.test/token")
+
+	cases := []struct {
+		name       string
+		status     int
+		body       io.ReadCloser
+		wantErr    string
+		wantExpiry time.Time
+	}{
+		{
+			name:    "non-2xx status",
+			status:  http.StatusUnauthorized,
+			body:    io.NopCloser(strings.NewReader("invalid_grant")),
+			wantErr: "token endpoint returned 401: invalid_grant",
+		},
+		{
+			name:    "malformed json",
+			status:  http.StatusOK,
+			body:    io.NopCloser(strings.NewReader("{bad")),
+			wantErr: "decode token response",
+		},
+		{
+			name:    "missing access_token",
+			status:  http.StatusOK,
+			body:    io.NopCloser(strings.NewReader(`{"expires_in":120}`)),
+			wantErr: "missing access_token",
+		},
+		{
+			name:    "body read error",
+			status:  http.StatusOK,
+			body:    io.NopCloser(errReader{}),
+			wantErr: "read token response",
+		},
+		{
+			name:       "non-positive expires_in defaults to 3600s",
+			status:     http.StatusOK,
+			body:       io.NopCloser(strings.NewReader(`{"access_token":"tok-ok","expires_in":0}`)),
+			wantExpiry: now.Add(3600 * time.Second),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			sender, err := NewHTTPFCMSender(credsPath)
+			if err != nil {
+				t.Fatalf("NewHTTPFCMSender: %v", err)
+			}
+			sender.httpClient = &http.Client{
+				Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+					return &http.Response{
+						StatusCode: tc.status,
+						Header:     make(http.Header),
+						Body:       tc.body,
+					}, nil
+				}),
+			}
+
+			tok, expiry, err := sender.fetchToken(context.Background(), now)
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("expected error containing %q, got %v", tc.wantErr, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if tok != "tok-ok" {
+				t.Errorf("expected token tok-ok, got %q", tok)
+			}
+			if !expiry.Equal(tc.wantExpiry) {
+				t.Errorf("expected expiry %v, got %v", tc.wantExpiry, expiry)
+			}
+		})
+	}
+}
+
+func TestHTTPFCMSender_PostFCMReadError(t *testing.T) {
+	credsPath, _ := writeTestServiceAccount(t, t.TempDir(), "ting-test", "https://oauth.example.test/token")
+	sender, err := NewHTTPFCMSender(credsPath)
+	if err != nil {
+		t.Fatalf("NewHTTPFCMSender: %v", err)
+	}
+	sender.httpClient = &http.Client{
+		Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     make(http.Header),
+				Body:       io.NopCloser(errReader{}),
+			}, nil
+		}),
+	}
+
+	_, _, err = sender.postFCM(context.Background(), "tok", []byte(`{"message":{"topic":"alerts"}}`))
+	if err == nil || !strings.Contains(err.Error(), "read fcm response") {
+		t.Fatalf("expected read fcm response error, got %v", err)
 	}
 }

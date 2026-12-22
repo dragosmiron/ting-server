@@ -6,7 +6,7 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"io"
-	"log"
+	"log/slog"
 	"mime"
 	"net/http"
 	"net/url"
@@ -66,7 +66,31 @@ func NewHandler(policy Policy, sender FCMSender) http.Handler {
 	mux.HandleFunc("POST /ntfy/{topic}", h.ntfy)
 	mux.HandleFunc("PUT /ntfy/{topic}", h.ntfy)
 	mux.HandleFunc("POST /trigger/{id}", h.trigger)
-	return mux
+	return requestLogMiddleware(mux)
+}
+
+type statusRecorder struct {
+	http.ResponseWriter
+	status int
+}
+
+func (r *statusRecorder) WriteHeader(code int) {
+	r.status = code
+	r.ResponseWriter.WriteHeader(code)
+}
+
+func requestLogMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+		next.ServeHTTP(rec, r)
+		slog.Info("http request",
+			"method", r.Method,
+			"path", r.URL.Path,
+			"status", rec.status,
+			"duration_ms", time.Since(start).Milliseconds(),
+		)
+	})
 }
 
 type ingestInput struct {
@@ -435,7 +459,7 @@ func (h *handler) dispatchAlert(ctx context.Context, topic string, alert Alert, 
 	sendCtx, cancel := context.WithTimeout(ctx, dispatchTimeout)
 	defer cancel()
 	if err := h.sender.Send(sendCtx, msg); err != nil {
-		log.Printf("send alert failed (label=%s): %v", label, err)
+		slog.Error("send alert failed", "label", label, "err", err)
 		return http.StatusBadGateway, "failed to send alert"
 	}
 	return 0, ""
