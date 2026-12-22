@@ -17,20 +17,20 @@ type triggerRequest struct {
 func (h *handler) trigger(w http.ResponseWriter, r *http.Request) {
 	tok, ok := h.authenticate(r, false, false)
 	if !ok {
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		writeError(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
 
 	id := r.PathValue("id")
 	trig, ok := h.policy.triggers[id]
 	if !ok {
-		http.Error(w, "trigger not found", http.StatusNotFound)
+		writeError(w, "trigger not found", http.StatusNotFound)
 		return
 	}
 
 	source, status, msg := resolveTokenSource(tok, trig.Source)
 	if status != 0 {
-		http.Error(w, msg, status)
+		writeError(w, msg, status)
 		return
 	}
 
@@ -39,7 +39,7 @@ func (h *handler) trigger(w http.ResponseWriter, r *http.Request) {
 	clear := false
 	bodyBytes, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
 	if err != nil {
-		http.Error(w, "invalid json", http.StatusBadRequest)
+		writeError(w, "invalid json", http.StatusBadRequest)
 		return
 	}
 	trimmed := strings.TrimSpace(string(bodyBytes))
@@ -49,20 +49,20 @@ func (h *handler) trigger(w http.ResponseWriter, r *http.Request) {
 		dec.UseNumber()
 		var req triggerRequest
 		if err := dec.Decode(&req); err != nil {
-			http.Error(w, "invalid json", http.StatusBadRequest)
+			writeError(w, "invalid json", http.StatusBadRequest)
 			return
 		}
 		if err := dec.Decode(&struct{}{}); err != io.EOF {
-			http.Error(w, "invalid json", http.StatusBadRequest)
+			writeError(w, "invalid json", http.StatusBadRequest)
 			return
 		}
 		if len(req.Clear) > 0 {
 			if strings.TrimSpace(string(req.Clear)) == "null" {
-				http.Error(w, "invalid clear", http.StatusBadRequest)
+				writeError(w, "invalid clear", http.StatusBadRequest)
 				return
 			}
 			if err := json.Unmarshal(req.Clear, &clear); err != nil {
-				http.Error(w, "invalid clear", http.StatusBadRequest)
+				writeError(w, "invalid clear", http.StatusBadRequest)
 				return
 			}
 		}
@@ -70,7 +70,7 @@ func (h *handler) trigger(w http.ResponseWriter, r *http.Request) {
 			for k, v := range req.Vars {
 				s, ok := coerceTriggerVar(v)
 				if !ok {
-					http.Error(w, "invalid vars", http.StatusBadRequest)
+					writeError(w, "invalid vars", http.StatusBadRequest)
 					return
 				}
 				vars[k] = s
@@ -82,16 +82,16 @@ func (h *handler) trigger(w http.ResponseWriter, r *http.Request) {
 
 	if clear {
 		if !trig.HasDedupe {
-			http.Error(w, "missing dedupe_key", http.StatusBadRequest)
+			writeError(w, "missing dedupe_key", http.StatusBadRequest)
 			return
 		}
 		rendered, missing := renderTemplate(trig.DedupeKey, vars)
 		if len(missing) > 0 {
-			http.Error(w, "missing variables: "+strings.Join(missing, ", "), http.StatusBadRequest)
+			writeError(w, "missing variables: "+strings.Join(missing, ", "), http.StatusBadRequest)
 			return
 		}
 		if strings.TrimSpace(rendered) == "" {
-			http.Error(w, "empty dedupe_key", http.StatusBadRequest)
+			writeError(w, "empty dedupe_key", http.StatusBadRequest)
 			return
 		}
 		alert.DedupeKey = rendered
@@ -115,7 +115,7 @@ func (h *handler) trigger(w http.ResponseWriter, r *http.Request) {
 				names = append(names, n)
 			}
 			sort.Strings(names)
-			http.Error(w, "missing variables: "+strings.Join(names, ", "), http.StatusBadRequest)
+			writeError(w, "missing variables: "+strings.Join(names, ", "), http.StatusBadRequest)
 			return
 		}
 		alert.Title = title
@@ -129,7 +129,7 @@ func (h *handler) trigger(w http.ResponseWriter, r *http.Request) {
 
 	status, msg = h.dispatchAlert(r.Context(), trig.Topic, alert, tok.label)
 	if status != 0 {
-		http.Error(w, msg, status)
+		writeError(w, msg, status)
 		return
 	}
 

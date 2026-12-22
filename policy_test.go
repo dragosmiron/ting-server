@@ -92,6 +92,7 @@ func TestParseConfig_RejectsInvalidConfigs(t *testing.T) {
 		{name: "empty topics array", content: `{"default_topic":"alerts","topics":[],"sources":[{"name":"a"}],"tokens":[{"label":"a","token":"t","sources":["a"]}]}`, want: "topics"},
 		{name: "invalid topic entry", content: `{"default_topic":"alerts","topics":["alerts","bad/topic"],"sources":[{"name":"a"}],"tokens":[{"label":"a","token":"t","sources":["a"]}]}`, want: "invalid topic"},
 		{name: "duplicate topic entry", content: `{"default_topic":"alerts","topics":["alerts","alerts"],"sources":[{"name":"a"}],"tokens":[{"label":"a","token":"t","sources":["a"]}]}`, want: "duplicate topic"},
+		{name: "reserved heartbeat topic", content: `{"default_topic":"alerts","topics":["alerts","ting_heartbeat"],"sources":[{"name":"a"}],"tokens":[{"label":"a","token":"t","sources":["a"]}]}`, want: "reserved"},
 		{name: "default_topic not in topics", content: `{"default_topic":"test","topics":["alerts"],"sources":[{"name":"a"}],"tokens":[{"label":"a","token":"t","sources":["a"]}]}`, want: "allowlist"},
 	}
 

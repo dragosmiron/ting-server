@@ -562,6 +562,31 @@ func TestNotify_RejectsEmptyTokenListNonBodyOverflowAndUpstreamFailure(t *testin
 		requireMessages(t, sender, 0)
 	})
 
+	t.Run("rejects when metadata leaves no room for ellipsis on non-empty body", func(t *testing.T) {
+		sender := &fakeFCMSender{}
+		h := NewHandler(testPolicy(), sender)
+
+		baseData := map[string]string{
+			"title":    "",
+			"body":     "",
+			"priority": "normal",
+			"source":   "gatus/api",
+			"label":    "neo2",
+			"url":      "",
+		}
+		baseBytes, _ := json.Marshal(baseData)
+		padLen := 4096 - len(baseBytes) - 2
+		payload, _ := json.Marshal(map[string]string{
+			"title":  strings.Repeat("T", padLen),
+			"body":   "non-empty",
+			"source": "gatus/api",
+		})
+		rec := post(h, "/notify", string(payload), map[string]string{"Authorization": "Bearer tok-neo2"})
+
+		requireStatus(t, rec, http.StatusBadRequest)
+		requireMessages(t, sender, 0)
+	})
+
 	t.Run("upstream fcm failure returns 502", func(t *testing.T) {
 		sender := &fakeFCMSender{err: errors.New("fcm down")}
 		h := NewHandler(testPolicy(), sender)
@@ -721,6 +746,33 @@ func TestNotify_DedupeKeyAndClearSerializationAnd4KBBudget(t *testing.T) {
 			t.Errorf("expected <= 4096 bytes, got %d", len(raw))
 		}
 	})
+
+	t.Run("rejects clear=true without usable dedupe_key", func(t *testing.T) {
+		for _, body := range []string{
+			`{"title":"Resolved","source":"gatus/api","clear":true}`,
+			`{"title":"Resolved","source":"gatus/api","dedupe_key":"   ","clear":true}`,
+		} {
+			sender := &fakeFCMSender{}
+			h := NewHandler(testPolicy(), sender)
+
+			rec := post(h, "/notify", body, map[string]string{"Authorization": "Bearer tok-neo2"})
+
+			requireStatus(t, rec, http.StatusBadRequest)
+			if ct := rec.Header().Get("Content-Type"); ct != "application/json" {
+				t.Errorf("expected application/json error response, got %q", ct)
+			}
+			var errResp struct {
+				Error string `json:"error"`
+			}
+			if err := json.Unmarshal(rec.Body.Bytes(), &errResp); err != nil {
+				t.Fatalf("expected JSON error body, got %q: %v", rec.Body.String(), err)
+			}
+			if errResp.Error != "missing dedupe_key" {
+				t.Errorf("expected error 'missing dedupe_key', got %q", errResp.Error)
+			}
+			requireMessages(t, sender, 0)
+		}
+	})
 }
 
 func TestGotifyMessage_Auth(t *testing.T) {
@@ -849,6 +901,18 @@ func TestGotifyMessage_PayloadMappingAndResponse(t *testing.T) {
 					t.Errorf("expected priority %q, got %q", tc.want, got)
 				}
 			})
+		}
+	})
+
+	t.Run("rejects negative priority with 400", func(t *testing.T) {
+		for _, body := range []string{`{"title":"T","priority":-1}`, `{"title":"T","priority":-5}`} {
+			sender := &fakeFCMSender{}
+			h := NewHandler(testPolicy(), sender)
+
+			rec := post(h, "/gotify/message", body, map[string]string{"Authorization": "Bearer tok-backup"})
+
+			requireStatus(t, rec, http.StatusBadRequest)
+			requireMessages(t, sender, 0)
 		}
 	})
 
@@ -1173,7 +1237,7 @@ func TestNtfy_PayloadMappingAndResponse(t *testing.T) {
 		}
 
 		t.Run("rejects unknown priority alias and out-of-range numbers", func(t *testing.T) {
-			for _, raw := range []string{`"extreme"`, "6", "0"} {
+			for _, raw := range []string{`"extreme"`, `"info"`, `"normal"`, "6", "0"} {
 				sender := &fakeFCMSender{}
 				h := NewHandler(testPolicy(), sender)
 
@@ -1307,6 +1371,18 @@ func TestNtfy_PayloadMappingAndResponse(t *testing.T) {
 					t.Errorf("expected empty body, got %q", msg.Data["body"])
 				}
 			})
+		}
+	})
+
+	t.Run("rejects negative priority with 400", func(t *testing.T) {
+		for _, body := range []string{`{"title":"T","priority":-1}`, `{"title":"T","priority":-5}`} {
+			sender := &fakeFCMSender{}
+			h := NewHandler(testPolicy(), sender)
+
+			rec := post(h, "/gotify/message", body, map[string]string{"Authorization": "Bearer tok-backup"})
+
+			requireStatus(t, rec, http.StatusBadRequest)
+			requireMessages(t, sender, 0)
 		}
 	})
 

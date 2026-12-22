@@ -113,7 +113,7 @@ For a VM, LXC, or bare-metal host without Docker (the release assets are statica
 ### `TING_CONFIG` schema
 
 - **`default_topic`** (required): the FCM Topic used when a push route names no destination. Must match `[a-zA-Z0-9-_.~%]{1,900}` and be one of the `topics` entries.
-- **`topics`** (required): a non-empty array of the FCM Topic names the server may publish to; it must include `default_topic`. Each entry matches the Topic charset and is unique. Any requested destination outside this allowlist is rejected with `403 topic not allowed` before contacting FCM.
+- **`topics`** (required): a non-empty array of the FCM Topic names the server may publish to; it must include `default_topic`. Each entry matches the Topic charset and is unique. `ting_heartbeat` is reserved for server heartbeats and rejected. Any requested destination outside this allowlist is rejected with `403 topic not allowed` before contacting FCM.
 - **`sources`**: array of `{ "name": "…" }`. Names match `[A-Za-z0-9_./-]{1,64}`, case-sensitive and unique. A Source may exist before any Token links to it.
 - **`tokens`**: array of `{ "label", "token", "sources" }`. `label` matches `[A-Za-z0-9_.-]{1,64}` and may repeat (two Tokens with the same label are handy during a rotation overlap); `token` is any non-empty secret string and must be unique; `sources` names one or more registered Sources; repeated names are ignored. Tokens and Sources are many-to-many.
 - **`triggers`** (optional): array of server-registered Triggers invoked via `POST /trigger/{id}`:
@@ -125,7 +125,7 @@ For a VM, LXC, or bare-metal host without Docker (the release assets are statica
 
 Startup refuses to run if any of the following fail:
 - The config file is missing or unreadable, or the JSON is invalid.
-- `default_topic` or `topics` is missing, empty, invalid, duplicated, or `default_topic` is not in `topics`.
+- `default_topic` or `topics` is missing, empty, invalid, duplicated, reserves `ting_heartbeat`, or `default_topic` is not in `topics`.
 - `sources` has an invalid or duplicate Source name.
 - `tokens` is empty, or an entry has an invalid Label, a missing or duplicate secret, no linked Sources, or an unknown Source.
 - `triggers` has an invalid or duplicate `id` (including `.` and `..`), a missing `title`, a `clear` field, an invalid `priority`, an unknown `topic`, an unknown declared `source`, or malformed `{{var}}` syntax.
@@ -136,6 +136,8 @@ Startup refuses to run if any of the following fail:
 - **Revoke a caller:** delete its Token entry (or unlink it from its Sources) and restart `ting-server`.
 
 ## HTTP API
+
+Error responses on all routes return `Content-Type: application/json` with `{"error":"<message>"}`.
 
 ### `GET /healthz`
 Unauthenticated health check. Returns `200 OK` (`ok`).
@@ -159,18 +161,18 @@ Authenticated via `Authorization: Bearer <token>` or `?token=<token>` using any 
 - `image`: Optional preview image URL. Must use `https://` (`ting-app` blocks cleartext `http://` traffic, so serve LAN snapshots behind a reverse proxy, Cloudflare Tunnel, or Tailscale HTTPS).
 - `topic`: optional FCM destination override from the JSON body `topic` or the `?topic=` query parameter (query wins over the body). It must be a valid Topic name and be present in the configured `topics` allowlist: malformed encoding/charset → `400 invalid topic`; valid but not allowlisted → `403 topic not allowed`; omitted → `default_topic`.
 - `dedupe_key`: optional **Dedupe Key** forwarded in `data["dedupe_key"]`. In `ting-app`, it updates an existing Alert in place instead of creating a duplicate.
-- `clear`: optional boolean. When `true`, sends `data["clear"] = "true"` so `ting-app` dismisses the matching Alert's notification and marks it read.
-- **4 KB FCM limit:** Oversized `body` values are UTF-8 safely truncated with `…` so the serialized `data` map (including the Token's `label`) fits within 4,096 bytes.
+- `clear`: optional boolean. When `true`, requires a non-empty, non-whitespace `dedupe_key` (`400 missing dedupe_key` otherwise) and sends `data["clear"] = "true"` so `ting-app` dismisses the matching Alert's notification and marks it read.
+- **4 KB FCM limit:** Oversized `body` values are UTF-8 safely truncated with `…` so the serialized `data` map (including the Token's `label`) fits within 4,096 bytes. If non-body fields leave no room for `…` on a non-empty `body`, the request is rejected with `400` instead of dropping the body.
 - Status codes: `200` sent; `400` invalid JSON/priority/topic, missing/malformed Source, or bad `%`-encoding; `401` missing/unknown/revoked Token; `403` unregistered/unlinked Source or Topic not in the allowlist; `502` upstream FCM failure.
 
 ### `POST /gotify/message`
-Gotify-compatible route. Authenticates via `X-Gotify-Key`, `Authorization: Bearer`, or `?token=`. The Source comes from `?source=` or `X-Source`, falling back to the Token's only linked Source — Gotify clients cannot set a Source, so a single-Source Token works unchanged, while a multi-Source Token must name one (there is no implicit `gotify` Source). The destination Topic comes from `?topic=` or the `X-Topic` header (query wins over the header), falling back to `default_topic`; it must be in the `topics` allowlist or the request is rejected with `403 topic not allowed` (`400 invalid topic` for malformed encoding).
+Gotify-compatible route. Authenticates via `X-Gotify-Key`, `Authorization: Bearer`, or `?token=`. Negative `priority` values are rejected with `400 invalid priority` (`0` → `info`, `1–3` → `low`, `4–6` or omitted → `normal`, `7–8` → `high`, `9+` → `urgent`). The Source comes from `?source=` or `X-Source`, falling back to the Token's only linked Source — Gotify clients cannot set a Source, so a single-Source Token works unchanged, while a multi-Source Token must name one (there is no implicit `gotify` Source). The destination Topic comes from `?topic=` or the `X-Topic` header (query wins over the header), falling back to `default_topic`; it must be in the `topics` allowlist or the request is rejected with `403 topic not allowed` (`400 invalid topic` for malformed encoding).
 
 ### `POST`/`PUT /ntfy` and `POST`/`PUT /ntfy/{topic}`
 ntfy-compatible route.
 - **Auth:** `Authorization: Bearer`, `?auth=`, or `?token=`.
 - **Input:** accepts official ntfy JSON (`Content-Type: application/json`: `topic`, `title`, `message`, `priority`, `click`, `attach`; unknown fields ignored) or a raw text body with `Title`, `Priority`, `Click`, `Attach` (or `X-`-prefixed) headers. RFC 2047-encoded header values are decoded.
-- **Priority mapping:** `min` → `info`, `1`/`2`/`low` → `low`, `3`/`default` (or omitted) → `normal`, `4`/`high` → `high`, `5`/`urgent`/`max` → `urgent`.
+- **Priority mapping:** `min` → `info`, `1`/`2`/`low` → `low`, `3`/`default` (or omitted) → `normal`, `4`/`high` → `high`, `5`/`urgent`/`max` → `urgent`. Any other value (including `"info"` and `"normal"`) is rejected with `400 invalid priority`.
 - **Topic:** `{topic}`, otherwise JSON `topic`, otherwise `default_topic`. Must be in `topics` (`403 topic not allowed`, or `400 invalid topic` for a malformed name).
 - **Source:** `?source=` or `X-Source`, falling back to the Token's only linked Source (there is no implicit `ntfy` Source).
 - **Response:** `200 OK` with minimal ntfy-shaped JSON (`id`, `event`).

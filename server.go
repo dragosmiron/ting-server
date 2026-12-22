@@ -85,16 +85,24 @@ type ingestRoute struct {
 	decode          func(r *http.Request) (*ingestInput, bool)
 }
 
+func writeError(w http.ResponseWriter, msg string, status int) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(struct {
+		Error string `json:"error"`
+	}{Error: msg})
+}
+
 func (h *handler) ingest(w http.ResponseWriter, r *http.Request, route ingestRoute) {
 	tok, ok := h.authenticate(r, route.acceptGotifyKey, route.acceptNtfyAuth)
 	if !ok {
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		writeError(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
 
 	in, ok := route.decode(r)
 	if !ok || in == nil {
-		http.Error(w, route.decodeErr, http.StatusBadRequest)
+		writeError(w, route.decodeErr, http.StatusBadRequest)
 		return
 	}
 
@@ -104,28 +112,28 @@ func (h *handler) ingest(w http.ResponseWriter, r *http.Request, route ingestRou
 	}
 	source, err := resolveRequestField(r, "source", encodedSource, "")
 	if err != nil {
-		http.Error(w, "invalid source", http.StatusBadRequest)
+		writeError(w, "invalid source", http.StatusBadRequest)
 		return
 	}
 	if source != "" && !validSourceRe.MatchString(source) {
-		http.Error(w, "invalid source", http.StatusBadRequest)
+		writeError(w, "invalid source", http.StatusBadRequest)
 		return
 	}
 	source, status, msg := resolveTokenSource(tok, source)
 	if status != 0 {
-		http.Error(w, msg, status)
+		writeError(w, msg, status)
 		return
 	}
 	in.alert.Source = source
 
 	topic, err := resolveRequestField(r, route.queryTopic, in.encodedTopic, in.topic)
 	if err != nil {
-		http.Error(w, "invalid topic", http.StatusBadRequest)
+		writeError(w, "invalid topic", http.StatusBadRequest)
 		return
 	}
 
 	if status, msg := h.dispatchAlert(r.Context(), topic, in.alert, tok.label); status != 0 {
-		http.Error(w, msg, status)
+		writeError(w, msg, status)
 		return
 	}
 
@@ -348,7 +356,7 @@ func mapNtfyPriority(raw string) string {
 	case "5", "urgent", "max":
 		return "urgent"
 	default:
-		return strings.ToLower(strings.TrimSpace(raw))
+		return "invalid"
 	}
 }
 
@@ -357,6 +365,8 @@ func mapGotifyPriority(p *int) string {
 		return "normal"
 	}
 	switch {
+	case *p < 0:
+		return "invalid"
 	case *p == 0:
 		return "info"
 	case *p <= 3:
@@ -379,6 +389,10 @@ func (h *handler) dispatchAlert(ctx context.Context, topic string, alert Alert, 
 	}
 	if !h.policy.allowedTopics[topic] {
 		return http.StatusForbidden, "topic not allowed"
+	}
+
+	if alert.Clear && strings.TrimSpace(alert.DedupeKey) == "" {
+		return http.StatusBadRequest, "missing dedupe_key"
 	}
 
 	if alert.Priority == "" {
@@ -538,8 +552,7 @@ func fitDataLimit(data map[string]string, maxBytes int) bool {
 		return true
 	}
 
-	data["body"] = ""
-	return encodedLen(data) <= maxBytes
+	return false
 }
 
 func encodedLen(data map[string]string) int {

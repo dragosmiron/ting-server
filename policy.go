@@ -156,6 +156,9 @@ func parseConfig(raw []byte) (Policy, error) {
 		if !validTopicRe.MatchString(t) {
 			return Policy{}, fmt.Errorf("invalid topic name %q", t)
 		}
+		if t == heartbeatTopic {
+			return Policy{}, fmt.Errorf("topic %q is reserved for server heartbeats", t)
+		}
 		if allowedTopics[t] {
 			return Policy{}, fmt.Errorf("duplicate topic name %q", t)
 		}
