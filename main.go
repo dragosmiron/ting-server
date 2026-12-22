@@ -13,6 +13,8 @@ import (
 	"time"
 )
 
+var version = "dev"
+
 type bootstrapConfig struct {
 	policy    Policy
 	port      string
@@ -50,6 +52,11 @@ func loadConfig(getenv func(string) string) (bootstrapConfig, error) {
 }
 
 func main() {
+	if len(os.Args) > 1 && (os.Args[1] == "--version" || os.Args[1] == "-version") {
+		fmt.Println(version)
+		return
+	}
+
 	cfg, err := loadConfig(os.Getenv)
 	if err != nil {
 		log.Fatalf("startup error: %v", err)
@@ -77,7 +84,7 @@ func main() {
 	go runHeartbeat(ctx, sender, heartbeatTopic, serverIDFromEnv(os.Getenv), heartbeatInterval)
 
 	go func() {
-		log.Printf("ting-server listening on :%s (default_topic=%s topics=[%s])", cfg.port, cfg.policy.DefaultTopic, strings.Join(cfg.policy.Topics, ", "))
+		log.Printf("ting-server %s listening on :%s (default_topic=%s topics=[%s])", version, cfg.port, cfg.policy.DefaultTopic, strings.Join(cfg.policy.Topics, ", "))
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Fatalf("server error: %v", err)
 		}

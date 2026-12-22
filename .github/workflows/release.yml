@@ -27,11 +27,14 @@ jobs:
           go vet ./...
           go test -v -race ./...
 
-      - name: Cross-compile release binaries
+      - name: Cross-compile release binaries and checksums
         run: |
           mkdir -p dist
-          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/ting-server-linux-amd64 .
-          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o dist/ting-server-linux-arm64 .
+          LDFLAGS="-s -w -X main.version=${GITHUB_REF_NAME}"
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="$LDFLAGS" -o dist/ting-server-linux-amd64 .
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="$LDFLAGS" -o dist/ting-server-linux-arm64 .
+          test "$(./dist/ting-server-linux-amd64 --version)" = "$GITHUB_REF_NAME"
+          (cd dist && sha256sum ting-server-linux-amd64 ting-server-linux-arm64 > SHA256SUMS)
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
@@ -62,6 +65,8 @@ jobs:
           context: .
           platforms: linux/amd64,linux/arm64
           push: true
+          build-args: |
+            VERSION=${{ github.ref_name }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
 
@@ -74,5 +79,5 @@ jobs:
             args+=(--prerelease)
           fi
           gh release create "$GITHUB_REF_NAME" \
-            dist/ting-server-linux-amd64 dist/ting-server-linux-arm64 \
+            dist/ting-server-linux-amd64 dist/ting-server-linux-arm64 dist/SHA256SUMS \
             --generate-notes "${args[@]}"

@@ -42,9 +42,10 @@ Pair with [ting-app](https://github.com/dragosmiron/ting-app) on Android under a
 
 For a VM, LXC, or bare-metal host without Docker (the release assets are statically linked Linux binaries):
 
-1. Download the latest release for your architecture (`amd64`/`arm64`) from [GitHub Releases](https://github.com/dragosmiron/ting-server/releases), install it, and create the config directory:
+1. Download the latest release for your architecture (`amd64`/`arm64`) and `SHA256SUMS` from [GitHub Releases](https://github.com/dragosmiron/ting-server/releases), verify the checksum, install the binary, and create the config directory:
 
    ```bash
+   sha256sum -c SHA256SUMS --ignore-missing
    install -m 0755 ting-server-linux-amd64 /usr/local/bin/ting-server
    mkdir -p /etc/ting-server
    ```

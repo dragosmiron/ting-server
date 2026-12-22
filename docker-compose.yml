@@ -1,7 +1,9 @@
 services:
   ting-server:
-    build: .
-    image: ting-server:latest
+    image: ghcr.io/dragosmiron/ting-server:latest
+    # To pin a specific release, replace :latest with e.g. :1.0.0
+    # To build from local source instead, uncomment:
+    # build: .
     container_name: ting-server
     restart: unless-stopped
     ports:
