@@ -311,13 +311,15 @@ func TestTrigger_ClearResolveAndTruncation(t *testing.T) {
 	requireStatus(t, rec, http.StatusOK)
 	msgs := requireMessages(t, sender, 1)
 	requireData(t, msgs[0].Data, map[string]string{
-		"title":      "",
-		"body":       "",
-		"url":        "",
-		"dedupe_key": "backup-db",
-		"clear":      "true",
-		"source":     "cron/backups",
-		"label":      "backup",
+		"title":          "",
+		"body":           "",
+		"url":            "",
+		"dedupe_key":     "backup-db",
+		"clear":          "true",
+		"source":         "cron/backups",
+		"label":          "backup",
+		"schema_version": "1",
+		"server_id":      "ting-server",
 	})
 
 	// 4096-byte truncation applies via shared dispatchAlert path.

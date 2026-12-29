@@ -44,14 +44,20 @@ type Alert struct {
 }
 
 type handler struct {
-	sender FCMSender
-	policy Policy
+	sender   FCMSender
+	policy   Policy
+	serverID string
 }
 
 func NewHandler(policy Policy, sender FCMSender) http.Handler {
+	return newHandler(policy, sender, defaultServerID)
+}
+
+func newHandler(policy Policy, sender FCMSender, serverID string) http.Handler {
 	h := &handler{
-		sender: sender,
-		policy: policy,
+		sender:   sender,
+		policy:   policy,
+		serverID: serverID,
 	}
 
 	mux := http.NewServeMux()
@@ -427,12 +433,14 @@ func (h *handler) dispatchAlert(ctx context.Context, topic string, alert Alert, 
 	}
 
 	data := map[string]string{
-		"title":    alert.Title,
-		"body":     alert.Body,
-		"priority": alert.Priority,
-		"source":   alert.Source,
-		"label":    label,
-		"url":      alert.URL,
+		"title":          alert.Title,
+		"body":           alert.Body,
+		"priority":       alert.Priority,
+		"source":         alert.Source,
+		"label":          label,
+		"url":            alert.URL,
+		"schema_version": schemaVersion,
+		"server_id":      h.serverID,
 	}
 	if alert.Image != "" {
 		data["image"] = alert.Image
