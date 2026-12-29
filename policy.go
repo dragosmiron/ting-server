@@ -10,9 +10,10 @@ import (
 )
 
 var (
-	validTopicRe  = regexp.MustCompile(`^[a-zA-Z0-9-_.~%]{1,900}$`)
-	validSourceRe = regexp.MustCompile(`^[A-Za-z0-9_./-]{1,64}$`)
-	validLabelRe  = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,64}$`)
+	validTopicRe    = regexp.MustCompile(`^[a-zA-Z0-9-_.~%]{1,64}$`)
+	validSourceRe   = regexp.MustCompile(`^[A-Za-z0-9_./-]{1,48}$`)
+	validLabelRe    = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,32}$`)
+	validServerIDRe = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,32}$`)
 )
 
 type tokenConfig struct {

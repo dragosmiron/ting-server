@@ -19,6 +19,7 @@ type bootstrapConfig struct {
 	policy    Policy
 	port      string
 	credsFile string
+	serverID  string
 }
 
 func loadConfig(getenv func(string) string) (bootstrapConfig, error) {
@@ -40,6 +41,14 @@ func loadConfig(getenv func(string) string) (bootstrapConfig, error) {
 		return bootstrapConfig{}, err
 	}
 
+	serverID := strings.TrimSpace(getenv("TING_SERVER_ID"))
+	if serverID == "" {
+		serverID = defaultServerID
+	}
+	if !validServerIDRe.MatchString(serverID) {
+		return bootstrapConfig{}, fmt.Errorf("invalid TING_SERVER_ID %q: must match [A-Za-z0-9_.-]{1,32}", serverID)
+	}
+
 	port := getenv("PORT")
 	if port == "" {
 		port = "8080"
@@ -48,6 +57,7 @@ func loadConfig(getenv func(string) string) (bootstrapConfig, error) {
 		policy:    policy,
 		port:      port,
 		credsFile: credsFile,
+		serverID:  serverID,
 	}, nil
 }
 
@@ -83,7 +93,7 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	go runHeartbeat(ctx, sender, heartbeatTopic, serverIDFromEnv(os.Getenv), heartbeatInterval)
+	go runHeartbeat(ctx, sender, heartbeatTopic, cfg.serverID, heartbeatInterval)
 
 	go func() {
 		slog.Info("listening", "version", version, "port", cfg.port, "default_topic", cfg.policy.DefaultTopic, "topics", strings.Join(cfg.policy.Topics, ", "))
@@ -107,13 +117,6 @@ const (
 	heartbeatTopic    = "ting_heartbeat"
 	defaultServerID   = "ting-server"
 )
-
-func serverIDFromEnv(getenv func(string) string) string {
-	if id := strings.TrimSpace(getenv("TING_SERVER_ID")); id != "" {
-		return id
-	}
-	return defaultServerID
-}
 
 func runHeartbeat(ctx context.Context, sender FCMSender, topic, serverID string, interval time.Duration) {
 	send := func() {
