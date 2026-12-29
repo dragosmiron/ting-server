@@ -64,6 +64,30 @@ func TestParseConfig_AllowsUnknownFieldsUnlinkedSourcesAndDuplicateLabels(t *tes
 	}
 }
 
+func TestParseConfig_AcceptsIdentifiersAtLimit(t *testing.T) {
+	label := strings.Repeat("l", 32)
+	source := strings.Repeat("s", 48)
+	topic := strings.Repeat("t", 64)
+	p, err := parseConfig([]byte(`{
+  "default_topic": "` + topic + `",
+  "topics": ["` + topic + `"],
+  "sources": [{"name": "` + source + `"}],
+  "tokens": [{"label": "` + label + `", "token": "tok", "sources": ["` + source + `"]}]
+}`))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if p.tokens[0].label != label {
+		t.Errorf("expected 32-char label preserved, got %q", p.tokens[0].label)
+	}
+	if len(p.tokens[0].sources) != 1 || p.tokens[0].sources[0] != source {
+		t.Errorf("expected 48-char source preserved, got %v", p.tokens[0].sources)
+	}
+	if p.DefaultTopic != topic || !p.allowedTopics[topic] {
+		t.Errorf("expected 64-char topic preserved, got %q", p.DefaultTopic)
+	}
+}
+
 func TestParseConfig_RejectsInvalidConfigs(t *testing.T) {
 	cases := []struct {
 		name    string
@@ -75,14 +99,15 @@ func TestParseConfig_RejectsInvalidConfigs(t *testing.T) {
 		{name: "missing token list", content: `{"sources":[{"name":"a"}]}`, want: "token"},
 		{name: "invalid source name", content: `{"sources":[{"name":"bad name"}],"tokens":[{"label":"a","token":"t","sources":["bad name"]}]}`, want: "source"},
 		{name: "empty source name", content: `{"sources":[{"name":""}],"tokens":[{"label":"a","token":"t","sources":[""]}]}`, want: "source"},
-		{name: "over-long source name", content: `{"sources":[{"name":"` + strings.Repeat("a", 65) + `"}],"tokens":[{"label":"a","token":"t","sources":["` + strings.Repeat("a", 65) + `"]}]}`, want: "source"},
+		{name: "over-long source name", content: `{"sources":[{"name":"` + strings.Repeat("a", 49) + `"}],"tokens":[{"label":"a","token":"t","sources":["` + strings.Repeat("a", 49) + `"]}]}`, want: "source"},
 		{name: "duplicate source name", content: `{"sources":[{"name":"a"},{"name":"a"}],"tokens":[{"label":"a","token":"t","sources":["a"]}]}`, want: "source"},
 		{name: "token references unknown source", content: `{"sources":[{"name":"a"}],"tokens":[{"label":"a","token":"t","sources":["b"]}]}`, want: "source"},
 		{name: "token links no sources", content: `{"sources":[{"name":"a"}],"tokens":[{"label":"a","token":"t","sources":[]}]}`, want: "source"},
 		{name: "token missing sources", content: `{"sources":[{"name":"a"}],"tokens":[{"label":"a","token":"t"}]}`, want: "source"},
 		{name: "missing label", content: `{"sources":[{"name":"a"}],"tokens":[{"token":"t","sources":["a"]}]}`, want: "label"},
 		{name: "invalid label chars", content: `{"sources":[{"name":"a"}],"tokens":[{"label":"bad label","token":"t","sources":["a"]}]}`, want: "label"},
-		{name: "over-long label", content: `{"sources":[{"name":"a"}],"tokens":[{"label":"` + strings.Repeat("l", 65) + `","token":"t","sources":["a"]}]}`, want: "label"},
+		{name: "over-long label", content: `{"sources":[{"name":"a"}],"tokens":[{"label":"` + strings.Repeat("l", 33) + `","token":"t","sources":["a"]}]}`, want: "label"},
+		{name: "over-long topic", content: `{"default_topic":"` + strings.Repeat("a", 65) + `","topics":["` + strings.Repeat("a", 65) + `"],"sources":[{"name":"a"}],"tokens":[{"label":"a","token":"t","sources":["a"]}]}`, want: "invalid topic"},
 		{name: "missing token value", content: `{"sources":[{"name":"a"}],"tokens":[{"label":"l","sources":["a"]}]}`, want: "token"},
 		{name: "empty token value", content: `{"sources":[{"name":"a"}],"tokens":[{"label":"l","token":"","sources":["a"]}]}`, want: "token"},
 		{name: "duplicate token value", content: `{"sources":[{"name":"a"}],"tokens":[{"label":"l1","token":"same","sources":["a"]},{"label":"l2","token":"same","sources":["a"]}]}`, want: "duplicate"},

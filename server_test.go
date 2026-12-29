@@ -417,7 +417,7 @@ func TestNotify_SourceAuthorizationErrors(t *testing.T) {
 	}{
 		{name: "missing source with multi-source token", target: "/notify", body: `{"title":"Hi"}`, wantStatus: http.StatusBadRequest},
 		{name: "malformed source name", target: "/notify", body: `{"title":"Hi","source":"gatus api"}`, wantStatus: http.StatusBadRequest},
-		{name: "over-long source name", target: "/notify", body: `{"title":"Hi","source":"` + strings.Repeat("a", 65) + `"}`, wantStatus: http.StatusBadRequest},
+		{name: "over-long source name", target: "/notify", body: `{"title":"Hi","source":"` + strings.Repeat("a", 49) + `"}`, wantStatus: http.StatusBadRequest},
 		{name: "unregistered source", target: "/notify", body: `{"title":"Hi","source":"nope"}`, wantStatus: http.StatusForbidden},
 		{name: "registered but unlinked source", target: "/notify", body: `{"title":"Hi","source":"cron"}`, wantStatus: http.StatusForbidden},
 		{name: "source names are case-sensitive", target: "/notify", body: `{"title":"Hi","source":"GATUS/API"}`, wantStatus: http.StatusForbidden},
@@ -485,7 +485,7 @@ func TestNotify_LabelCountsToward4096ByteBudget(t *testing.T) {
 		"default_topic": "alerts",
 		"topics": ["alerts"],
 		"sources": [{"name": "gatus/api"}],
-		"tokens": [{"label": "`+strings.Repeat("L", 64)+`", "token": "tok", "sources": ["gatus/api"]}]
+		"tokens": [{"label": "`+strings.Repeat("L", 32)+`", "token": "tok", "sources": ["gatus/api"]}]
 	}`)
 	sender := &fakeFCMSender{}
 	h := NewHandler(policy, sender)
@@ -498,8 +498,8 @@ func TestNotify_LabelCountsToward4096ByteBudget(t *testing.T) {
 	rec := post(h, "/notify", string(payload), map[string]string{"Authorization": "Bearer tok"})
 	requireStatus(t, rec, http.StatusOK)
 	msg := sender.messages[0]
-	if msg.Data["label"] != strings.Repeat("L", 64) {
-		t.Errorf("expected 64-char label preserved")
+	if msg.Data["label"] != strings.Repeat("L", 32) {
+		t.Errorf("expected 32-char label preserved")
 	}
 	raw, _ := json.Marshal(msg.Data)
 	if len(raw) > 4096 {
@@ -1505,9 +1505,9 @@ func TestNtfy_TopicRouting(t *testing.T) {
 			body:   `{"topic":"bad/topic","message":"hi"}`,
 		},
 		{
-			name:   "over 900 chars in JSON topic",
+			name:   "over 64 chars in JSON topic",
 			target: "/ntfy",
-			body:   `{"topic":"` + strings.Repeat("a", 901) + `","message":"hi"}`,
+			body:   `{"topic":"` + strings.Repeat("a", 65) + `","message":"hi"}`,
 		},
 	}
 	for _, tc := range invalid {
@@ -1582,7 +1582,7 @@ func TestNotify_TopicOverrideFallbackAndValidation(t *testing.T) {
 	}{
 		{name: "slash in JSON topic", target: "/notify", body: `{"title":"Hi","source":"gatus/api","topic":"bad/topic"}`},
 		{name: "space in query topic", target: "/notify?topic=bad%20topic", body: `{"title":"Hi","source":"gatus/api"}`},
-		{name: "over 900 chars", target: "/notify", body: `{"title":"Hi","source":"gatus/api","topic":"` + strings.Repeat("a", 901) + `"}`},
+		{name: "over 64 chars", target: "/notify", body: `{"title":"Hi","source":"gatus/api","topic":"` + strings.Repeat("a", 65) + `"}`},
 	} {
 		t.Run("rejects invalid topic: "+tc.name, func(t *testing.T) {
 			sender := &fakeFCMSender{}
@@ -1999,12 +1999,53 @@ func TestRunHeartbeat_SendsNormalPriorityInfoMessageAndStopsOnCancel(t *testing.
 	})
 }
 
-func TestServerIDFromEnv(t *testing.T) {
-	if got := serverIDFromEnv(func(string) string { return "" }); got != defaultServerID {
-		t.Errorf("expected default %q, got %q", defaultServerID, got)
+func TestLoadConfig_ServerID(t *testing.T) {
+	path := writeConfigFile(t, validConfigJSON)
+	withServerID := func(id string) func(string) string {
+		env := configEnv(path, "/tmp/sa.json")
+		return func(k string) string {
+			if k == "TING_SERVER_ID" {
+				return id
+			}
+			return env(k)
+		}
 	}
-	if got := serverIDFromEnv(func(string) string { return "  nas-01  " }); got != "nas-01" {
-		t.Errorf("expected 'nas-01', got %q", got)
+
+	for _, tc := range []struct {
+		name string
+		env  string
+		want string
+	}{
+		{name: "missing defaults", env: "", want: defaultServerID},
+		{name: "blank defaults", env: "  ", want: defaultServerID},
+		{name: "trimmed value", env: "  nas-01  ", want: "nas-01"},
+		{name: "valid at limit", env: strings.Repeat("s", 32), want: strings.Repeat("s", 32)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := loadConfig(withServerID(tc.env))
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if cfg.serverID != tc.want {
+				t.Errorf("expected serverID %q, got %q", tc.want, cfg.serverID)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name string
+		env  string
+	}{
+		{name: "over limit", env: strings.Repeat("s", 33)},
+		{name: "invalid chars", env: "bad id"},
+		{name: "slash", env: "nas/01"},
+	} {
+		t.Run("rejects "+tc.name, func(t *testing.T) {
+			_, err := loadConfig(withServerID(tc.env))
+			if err == nil || !strings.Contains(err.Error(), "TING_SERVER_ID") {
+				t.Fatalf("expected TING_SERVER_ID error, got %v", err)
+			}
+		})
 	}
 }
 

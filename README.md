@@ -106,24 +106,25 @@ For a VM, LXC, or bare-metal host without Docker (the release assets are statica
 | `TING_CONFIG` | Yes | — | Path to the mounted JSON file holding the Topic policy, Source registry and Tokens (see below). |
 | `FIREBASE_CREDENTIALS_FILE` | Yes | — | Path to your Firebase Service Account JSON file. |
 | `PORT` | No | `8080` | HTTP listen port. |
-| `TING_SERVER_ID` | No | `ting-server` | Identifier sent in the `server_id` field of heartbeats so `ting-app` can track multiple servers separately. |
+| `TING_SERVER_ID` | No | `ting-server` | Identifier sent in the `server_id` field of heartbeats so `ting-app` can track multiple servers separately. Must match `^[A-Za-z0-9_.-]{1,32}$` after trimming; blank/unset uses the default, and an invalid or oversized value fails startup. |
 
 `TING_SECRET` is removed and has no compatibility fallback. `FCM_TOPIC` is no longer read: a leftover value is ignored without a startup error, and the default Topic plus the allowed-topic list live in `TING_CONFIG` as `default_topic` and `topics`.
 
 ### `TING_CONFIG` schema
 
-- **`default_topic`** (required): the FCM Topic used when a push route names no destination. Must match `[a-zA-Z0-9-_.~%]{1,900}` and be one of the `topics` entries.
-- **`topics`** (required): a non-empty array of the FCM Topic names the server may publish to; it must include `default_topic`. Each entry matches the Topic charset and is unique. `ting_heartbeat` is reserved for server heartbeats and rejected. Any requested destination outside this allowlist is rejected with `403 topic not allowed` before contacting FCM.
-- **`sources`**: array of `{ "name": "…" }`. Names match `[A-Za-z0-9_./-]{1,64}`, case-sensitive and unique. A Source may exist before any Token links to it.
-- **`tokens`**: array of `{ "label", "token", "sources" }`. `label` matches `[A-Za-z0-9_.-]{1,64}` and may repeat (two Tokens with the same label are handy during a rotation overlap); `token` is any non-empty secret string and must be unique; `sources` names one or more registered Sources; repeated names are ignored. Tokens and Sources are many-to-many.
+- **`default_topic`** (required): the FCM Topic used when a push route names no destination. Must match `^[a-zA-Z0-9-_.~%]{1,64}$` and be one of the `topics` entries.
+- **`topics`** (required): a non-empty array of the FCM Topic names the server may publish to; it must include `default_topic`. Each entry matches `^[a-zA-Z0-9-_.~%]{1,64}$` and is unique. `ting_heartbeat` is reserved for server heartbeats and rejected. Any requested destination outside this allowlist is rejected with `403 topic not allowed` before contacting FCM.
+- **`sources`**: array of `{ "name": "…" }`. Names match `^[A-Za-z0-9_./-]{1,48}$`, case-sensitive and unique. A Source may exist before any Token links to it.
+- **`tokens`**: array of `{ "label", "token", "sources" }`. `label` matches `^[A-Za-z0-9_.-]{1,32}$` and may repeat (two Tokens with the same label are handy during a rotation overlap); `token` is any non-empty secret string and must be unique; `sources` names one or more registered Sources; repeated names are ignored. Tokens and Sources are many-to-many.
 - **`triggers`** (optional): array of server-registered Triggers invoked via `POST /trigger/{id}`:
-  - Required: `id` (`^[A-Za-z0-9_.-]{1,64}$`, excluding `.` and `..`, unique across `triggers`) and non-empty `title`.
+  - Required: `id` (`^[A-Za-z0-9_.-]{1,32}$`, excluding `.` and `..`, unique across `triggers`) and non-empty `title`.
   - Optional: `body`, `priority` (defaults to `normal`; `info|low|normal|high|urgent`), `source` (must exist in `sources`; logs a warning if linked to zero Tokens), `topic` (defaults to `default_topic`; must be in `topics`), `url`, `image`, and `dedupe_key`.
   - Static `clear` is forbidden on Trigger entries in `TING_CONFIG`; clearing is request-time only.
   - `{{var}}` placeholders are allowed in `title`, `body`, `url`, `image`, and `dedupe_key` (`[A-Za-z_][A-Za-z0-9_]*`, optional whitespace inside braces).
 - Unknown JSON fields are ignored.
 
 Startup refuses to run if any of the following fail:
+- `TING_SERVER_ID` is set to a value that does not match `^[A-Za-z0-9_.-]{1,32}$`.
 - The config file is missing or unreadable, or the JSON is invalid.
 - `default_topic` or `topics` is missing, empty, invalid, duplicated, reserves `ting_heartbeat`, or `default_topic` is not in `topics`.
 - `sources` has an invalid or duplicate Source name.

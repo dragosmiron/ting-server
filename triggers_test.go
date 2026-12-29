@@ -72,6 +72,14 @@ func TestParseConfig_TriggersOrphanedSourceWarnsAndStarts(t *testing.T) {
 	}
 }
 
+func TestParseConfig_TriggerIDAtLimit(t *testing.T) {
+	id := strings.Repeat("a", 32)
+	p := triggerTestPolicy(t, `[{"id":"`+id+`","title":"T"}]`)
+	if _, ok := p.triggers[id]; !ok {
+		t.Fatalf("expected 32-char trigger id accepted, got %v", p.triggers)
+	}
+}
+
 func TestParseConfig_TriggersRejectsInvalid(t *testing.T) {
 	cases := []struct {
 		name     string
@@ -80,7 +88,7 @@ func TestParseConfig_TriggersRejectsInvalid(t *testing.T) {
 	}{
 		{name: "empty id", triggers: `[{"id":"","title":"T"}]`, want: "invalid trigger id"},
 		{name: "bad id charset", triggers: `[{"id":"bad id","title":"T"}]`, want: "invalid trigger id"},
-		{name: "over-long id", triggers: `[{"id":"` + strings.Repeat("a", 65) + `","title":"T"}]`, want: "invalid trigger id"},
+		{name: "over-long id", triggers: `[{"id":"` + strings.Repeat("a", 33) + `","title":"T"}]`, want: "invalid trigger id"},
 		{name: "dot id", triggers: `[{"id":".","title":"T"}]`, want: "invalid trigger id"},
 		{name: "dot-dot id", triggers: `[{"id":"..","title":"T"}]`, want: "invalid trigger id"},
 		{name: "duplicate id", triggers: `[{"id":"dup","title":"A"},{"id":"dup","title":"B"}]`, want: "duplicate trigger id"},
