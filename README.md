@@ -10,7 +10,7 @@ Pair with [ting-app](https://github.com/dragosmiron/ting-app) on Android under a
 
 1. Homelab tools `POST /notify` with their own Token and a JSON Alert payload whose `source` is a registered Source linked to that Token.
 2. `ting-server` signs RS256 OAuth2 JWTs using your Firebase Service Account JSON and caches the access token.
-3. `ting-server` publishes a `data`-only FCM HTTP v1 payload with `android.priority: "high"` (or `"normal"` for silent `info` Alerts) to the resolved FCM Topic — the request's `topic` override when it is in the configured `topics` allowlist, otherwise `default_topic` — stamped with the Token's `label`.
+3. `ting-server` publishes a `data`-only FCM HTTP v1 payload with `android.priority: "high"` (or `"normal"` for silent `info` Alerts) to the resolved FCM Topic — the request's `topic` override when it is in the configured `topics` allowlist, otherwise `default_topic` — stamped with the Token's `label`, `"schema_version": "1"`, and the server's `server_id`.
 
 ## Quick Start (Docker Compose)
 
@@ -106,7 +106,7 @@ For a VM, LXC, or bare-metal host without Docker (the release assets are statica
 | `TING_CONFIG` | Yes | — | Path to the mounted JSON file holding the Topic policy, Source registry and Tokens (see below). |
 | `FIREBASE_CREDENTIALS_FILE` | Yes | — | Path to your Firebase Service Account JSON file. |
 | `PORT` | No | `8080` | HTTP listen port. |
-| `TING_SERVER_ID` | No | `ting-server` | Identifier sent in the `server_id` field of heartbeats so `ting-app` can track multiple servers separately. Must match `^[A-Za-z0-9_.-]{1,32}$` after trimming; blank/unset uses the default, and an invalid or oversized value fails startup. |
+| `TING_SERVER_ID` | No | `ting-server` | Identifier sent in the `server_id` field of every FCM payload (heartbeats, Alerts, and clear payloads) so `ting-app` can track multiple servers separately and attribute schema mismatches. Must match `^[A-Za-z0-9_.-]{1,32}$` after trimming; blank/unset uses the default, and an invalid or oversized value fails startup. |
 
 `TING_SECRET` is removed and has no compatibility fallback. `FCM_TOPIC` is no longer read: a leftover value is ignored without a startup error, and the default Topic plus the allowed-topic list live in `TING_CONFIG` as `default_topic` and `topics`.
 
@@ -163,7 +163,8 @@ Authenticated via `Authorization: Bearer <token>` or `?token=<token>` using any 
 - `topic`: optional FCM destination override from the JSON body `topic` or the `?topic=` query parameter (query wins over the body). It must be a valid Topic name and be present in the configured `topics` allowlist: malformed encoding/charset → `400 invalid topic`; valid but not allowlisted → `403 topic not allowed`; omitted → `default_topic`.
 - `dedupe_key`: optional **Dedupe Key** forwarded in `data["dedupe_key"]`. In `ting-app`, it updates an existing Alert in place instead of creating a duplicate.
 - `clear`: optional boolean. When `true`, requires a non-empty, non-whitespace `dedupe_key` (`400 missing dedupe_key` otherwise) and sends `data["clear"] = "true"` so `ting-app` dismisses the matching Alert's notification and marks it read.
-- **4 KB FCM limit:** Oversized `body` values are UTF-8 safely truncated with `…` so the serialized `data` map (including the Token's `label`) fits within 4,096 bytes. If non-body fields leave no room for `…` on a non-empty `body`, the request is rejected with `400` instead of dropping the body.
+- **FCM payload metadata:** every outbound FCM `data` map — heartbeats, Alerts across all routes (`/notify`, `/gotify/message`, `/ntfy`, `/trigger/{id}`), and `clear: true` payloads — carries `"schema_version": "1"` (the FCM wire-format Schema Version) and `"server_id"` (from `TING_SERVER_ID`, defaulting to `"ting-server"`). `ting-app` uses these to detect a server/app wire-format mismatch on whichever payload arrives first and attribute it to the right server instance.
+- **4 KB FCM limit:** Oversized `body` values are UTF-8 safely truncated with `…` so the serialized `data` map (including the Token's `label`, `schema_version`, and `server_id`) fits within 4,096 bytes. If non-body fields leave no room for `…` on a non-empty `body`, the request is rejected with `400` instead of dropping the body.
 - Status codes: `200` sent; `400` invalid JSON/priority/topic, missing/malformed Source, or bad `%`-encoding; `401` missing/unknown/revoked Token; `403` unregistered/unlinked Source or Topic not in the allowlist; `502` upstream FCM failure.
 
 ### `POST /gotify/message`
@@ -221,7 +222,7 @@ alerting:
 
 `ting-server` automatically sends a silent heartbeat to the dedicated hidden topic `ting_heartbeat` on startup and every **12 hours** using `priority: "info"` and `android.priority: "normal"`. Because `info` Alerts do not display a notification, `normal` FCM priority avoids consuming Android's high-priority budget and prevents FCM deprioritization of real Alerts. `ting-app` subscribes to `ting_heartbeat` automatically regardless of which user Topics are configured.
 
-Each heartbeat payload carries a dedicated **`server_id`** field (configured via the optional `TING_SERVER_ID` environment variable, defaulting to `"ting-server"`) and omits `label`, keeping `label` strictly reserved for caller Token Labels:
+Each heartbeat payload carries `schema_version: "1"` and a dedicated **`server_id`** field (configured via the optional `TING_SERVER_ID` environment variable, defaulting to `"ting-server"`) and omits `label`, keeping `label` strictly reserved for caller Token Labels:
 
 ```json
 {
@@ -231,7 +232,8 @@ Each heartbeat payload carries a dedicated **`server_id`** field (configured via
   "source": "ting-server/heartbeat",
   "server_id": "neo2",
   "url": "",
-  "heartbeat": "true"
+  "heartbeat": "true",
+  "schema_version": "1"
 }
 ```
 

@@ -130,6 +130,12 @@ func requireTruncatedData(t *testing.T, data map[string]string, wantLabel string
 	if data["label"] != wantLabel {
 		t.Errorf("expected stamped label %q preserved after truncation, got %q", wantLabel, data["label"])
 	}
+	if data["schema_version"] != "1" {
+		t.Errorf("expected schema_version '1' preserved after truncation, got %q", data["schema_version"])
+	}
+	if data["server_id"] != defaultServerID {
+		t.Errorf("expected server_id %q preserved after truncation, got %q", defaultServerID, data["server_id"])
+	}
 }
 
 func TestHealthz_Returns200WithoutAuth(t *testing.T) {
@@ -214,12 +220,14 @@ func TestNotify_AcceptsBearerAndQueryTokenAndSendsDataOnlyHighPriority(t *testin
 				t.Errorf("expected android.priority 'high', got %q", msg.Android.Priority)
 			}
 			requireData(t, msg.Data, map[string]string{
-				"title":    "Gatus: API",
-				"body":     "502 Bad Gateway",
-				"priority": "normal",
-				"source":   "cron",
-				"label":    "backup",
-				"url":      "https://gatus.example.com",
+				"title":          "Gatus: API",
+				"body":           "502 Bad Gateway",
+				"priority":       "normal",
+				"source":         "cron",
+				"label":          "backup",
+				"url":            "https://gatus.example.com",
+				"schema_version": "1",
+				"server_id":      "ting-server",
 			})
 		})
 	}
@@ -685,6 +693,9 @@ func TestNotify_DedupeKeyAndClearSerializationAnd4KBBudget(t *testing.T) {
 		if data["clear"] != "true" {
 			t.Errorf("expected data[clear] = %q, got %q", "true", data["clear"])
 		}
+		if data["schema_version"] != "1" || data["server_id"] != "ting-server" {
+			t.Errorf("expected clear payload stamped with schema_version '1' and server_id 'ting-server', got %q/%q", data["schema_version"], data["server_id"])
+		}
 	})
 
 	t.Run("omits dedupe_key and clear when empty or false", func(t *testing.T) {
@@ -845,13 +856,15 @@ func TestGotifyMessage_PayloadMappingAndResponse(t *testing.T) {
 			t.Errorf("expected topic 'homelab', got %q", msg.Topic)
 		}
 		requireData(t, msg.Data, map[string]string{
-			"title":    "Proxmox Backup",
-			"body":     "vzdump 101 completed",
-			"priority": "high",
-			"source":   "cron",
-			"label":    "backup",
-			"url":      "https://pve.example.com/101",
-			"image":    "https://pve.example.com/chart.png",
+			"title":          "Proxmox Backup",
+			"body":           "vzdump 101 completed",
+			"priority":       "high",
+			"source":         "cron",
+			"label":          "backup",
+			"url":            "https://pve.example.com/101",
+			"image":          "https://pve.example.com/chart.png",
+			"schema_version": "1",
+			"server_id":      "ting-server",
 		})
 
 		var resp struct {
@@ -1172,13 +1185,15 @@ func TestNtfy_PayloadMappingAndResponse(t *testing.T) {
 			t.Errorf("expected topic 'backups', got %q", msg.Topic)
 		}
 		requireData(t, msg.Data, map[string]string{
-			"title":    "Disk Full",
-			"body":     "/var/log at 98%",
-			"priority": "high",
-			"source":   "cron",
-			"label":    "backup",
-			"url":      "https://pve.example.com/alert",
-			"image":    "https://pve.example.com/chart.png",
+			"title":          "Disk Full",
+			"body":           "/var/log at 98%",
+			"priority":       "high",
+			"source":         "cron",
+			"label":          "backup",
+			"url":            "https://pve.example.com/alert",
+			"image":          "https://pve.example.com/chart.png",
+			"schema_version": "1",
+			"server_id":      "ting-server",
 		})
 
 		var resp struct {
@@ -1991,11 +2006,12 @@ func TestRunHeartbeat_SendsNormalPriorityInfoMessageAndStopsOnCancel(t *testing.
 		t.Errorf("expected heartbeat payload to omit 'label', got %q", msg.Data["label"])
 	}
 	requireData(t, msg.Data, map[string]string{
-		"title":     "Heartbeat",
-		"priority":  "info",
-		"source":    heartbeatSource,
-		"server_id": "neo2",
-		"heartbeat": "true",
+		"title":          "Heartbeat",
+		"priority":       "info",
+		"source":         heartbeatSource,
+		"server_id":      "neo2",
+		"heartbeat":      "true",
+		"schema_version": "1",
 	})
 }
 
@@ -2148,5 +2164,127 @@ func TestDispatchAlert_AppliesDeadlineWithinWriteTimeoutAndReturns502(t *testing
 	}
 	if time.Since(start) > 2*time.Second {
 		t.Fatalf("expected prompt return on canceled context, took %s", time.Since(start))
+	}
+}
+
+func TestPayloads_StampSchemaVersionAndServerIDFromConfig(t *testing.T) {
+	cases := []struct {
+		name   string
+		env    string
+		wantID string
+	}{
+		{name: "default server id", env: "", wantID: defaultServerID},
+		{name: "custom server id", env: "  nas-01  ", wantID: "nas-01"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := writeConfigFile(t, validConfigJSON)
+			base := configEnv(path, "/tmp/sa.json")
+			cfg, err := loadConfig(func(k string) string {
+				if k == "TING_SERVER_ID" {
+					return tc.env
+				}
+				return base(k)
+			})
+			if err != nil {
+				t.Fatalf("loadConfig: %v", err)
+			}
+
+			sender := &fakeFCMSender{}
+			h := newHandler(cfg.policy, sender, cfg.serverID)
+
+			rec := post(h, "/notify",
+				`{"title":"Disk Full","body":"Resolved","source":"gatus/api","dedupe_key":"disk-neo2","clear":true}`,
+				map[string]string{"Authorization": "Bearer tok-neo2"})
+			requireStatus(t, rec, http.StatusOK)
+			msgs := requireMessages(t, sender, 1)
+			requireData(t, msgs[0].Data, map[string]string{
+				"clear":          "true",
+				"schema_version": "1",
+				"server_id":      tc.wantID,
+			})
+
+			ctx, cancel := context.WithCancel(context.Background())
+			hbSender := &channelFCMSender{ch: make(chan FCMMessage, 2)}
+			var wg sync.WaitGroup
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				runHeartbeat(ctx, hbSender, "alerts", cfg.serverID, 12*time.Hour)
+			}()
+			select {
+			case msg := <-hbSender.ch:
+				requireData(t, msg.Data, map[string]string{
+					"schema_version": "1",
+					"server_id":      tc.wantID,
+				})
+			case <-time.After(time.Second):
+				cancel()
+				wg.Wait()
+				t.Fatal("timed out waiting for heartbeat message")
+			}
+			cancel()
+			wg.Wait()
+		})
+	}
+}
+
+func TestNotify_SchemaVersionAndServerIDCountToward4096ByteBudget(t *testing.T) {
+	serverID := strings.Repeat("s", 32)
+	sender := &fakeFCMSender{}
+	h := newHandler(testPolicy(), sender, serverID)
+
+	stamped := func(body string) map[string]string {
+		return map[string]string{
+			"title":          "Big",
+			"body":           body,
+			"priority":       "normal",
+			"source":         "gatus/api",
+			"label":          "neo2",
+			"url":            "",
+			"schema_version": "1",
+			"server_id":      serverID,
+		}
+	}
+	unstamped := func(body string) map[string]string {
+		m := stamped(body)
+		delete(m, "schema_version")
+		delete(m, "server_id")
+		return m
+	}
+
+	// Pick the largest body that fits only when schema_version and server_id are not counted.
+	baseBytes, _ := json.Marshal(unstamped(""))
+	body := strings.Repeat("b", 4096-len(baseBytes))
+	if raw, _ := json.Marshal(unstamped(body)); len(raw) > 4096 {
+		t.Fatalf("test setup: unstamped payload %d bytes exceeds 4096", len(raw))
+	}
+	if raw, _ := json.Marshal(stamped(body)); len(raw) <= 4096 {
+		t.Fatalf("test setup: stamped payload %d bytes should exceed 4096", len(raw))
+	}
+
+	payload, _ := json.Marshal(map[string]string{
+		"title":  "Big",
+		"body":   body,
+		"source": "gatus/api",
+	})
+	rec := post(h, "/notify", string(payload), map[string]string{"Authorization": "Bearer tok-neo2"})
+	requireStatus(t, rec, http.StatusOK)
+	msg := requireMessages(t, sender, 1)[0]
+	requireData(t, msg.Data, map[string]string{
+		"schema_version": "1",
+		"server_id":      serverID,
+		"label":          "neo2",
+	})
+	if !strings.HasSuffix(msg.Data["body"], "…") {
+		t.Errorf("expected body truncated to make room for schema_version and server_id")
+	}
+	if !utf8.ValidString(msg.Data["body"]) {
+		t.Errorf("truncated body is not valid UTF-8")
+	}
+	raw, _ := json.Marshal(msg.Data)
+	if len(raw) > 4096 {
+		t.Errorf("serialized data payload %d bytes exceeds 4096", len(raw))
 	}
 }

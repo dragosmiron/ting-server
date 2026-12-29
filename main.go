@@ -83,7 +83,7 @@ func main() {
 
 	srv := &http.Server{
 		Addr:              ":" + cfg.port,
-		Handler:           NewHandler(cfg.policy, sender),
+		Handler:           newHandler(cfg.policy, sender, cfg.serverID),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
 		WriteTimeout:      20 * time.Second,
@@ -116,6 +116,7 @@ const (
 	heartbeatSource   = "ting-server/heartbeat"
 	heartbeatTopic    = "ting_heartbeat"
 	defaultServerID   = "ting-server"
+	schemaVersion     = "1"
 )
 
 func runHeartbeat(ctx context.Context, sender FCMSender, topic, serverID string, interval time.Duration) {
@@ -123,13 +124,14 @@ func runHeartbeat(ctx context.Context, sender FCMSender, topic, serverID string,
 		msg := FCMMessage{
 			Topic: topic,
 			Data: map[string]string{
-				"title":     "Heartbeat",
-				"body":      "Ting server heartbeat",
-				"priority":  "info",
-				"source":    heartbeatSource,
-				"server_id": serverID,
-				"url":       "",
-				"heartbeat": "true",
+				"title":          "Heartbeat",
+				"body":           "Ting server heartbeat",
+				"priority":       "info",
+				"source":         heartbeatSource,
+				"server_id":      serverID,
+				"url":            "",
+				"heartbeat":      "true",
+				"schema_version": schemaVersion,
 			},
 			Android: AndroidConfig{Priority: "normal"},
 		}
