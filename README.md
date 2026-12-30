@@ -5,7 +5,7 @@
 
 Lightweight Go HTTP-to-FCM relay for self-hosted homelab alerting. Accepts webhooks from Gatus, `curl`, cron scripts, and Gotify/ntfy clients, authenticates each caller with its own Token, and forwards `data`-only, high-priority pushes to Google Firebase Cloud Messaging (FCM) HTTP v1 using your own Firebase Service Account.
 
-Pair with [ting-app](https://github.com/dragosmiron/ting-app) on Android under a **Bring-Your-Own-Firebase (BYOF)** setup: zero central server, ~0% battery overhead, and reliable Doze-mode delivery without battery optimization exemptions.
+Pair with [ting-app](https://github.com/dragosmiron/ting-app) on Android under a **Bring-Your-Own-Firebase (BYOF)** setup—you create your own free Firebase project and plug your keys into both the server (`service-account.json`) and the app (`google-services.json`): zero central server, ~0% battery overhead, and reliable Doze-mode delivery without battery optimization exemptions.
 
 ## How It Works
 
