@@ -96,7 +96,7 @@ For a VM, LXC, or bare-metal host without Docker (the release assets are statica
 
    Logs go to journald: `journalctl -u ting-server -f`.
 
-6. **Upgrade:** download the new binary, replace `/usr/local/bin/ting-server`, and `systemctl restart ting-server`. Keep a backup of the old binary and `/etc/ting-server/` until the new version is verified.
+6. **Upgrade:** download the new binary, replace `/usr/local/bin/ting-server`, and `systemctl restart ting-server`. Check the installed version with `ting-server --version`. Keep a backup of the old binary and `/etc/ting-server/` until the new version is verified.
 
 > Troubleshooting: if every send returns `502` and the journal shows `dial tcp: lookup oauth2.googleapis.com ... network is unreachable`, the host has no working route/DNS to the internet — fix its networking/DHCP first; the service itself is fine.
 
@@ -166,7 +166,12 @@ Authenticated via `Authorization: Bearer <token>` or `?token=<token>` using any 
 - `clear`: optional boolean. When `true`, requires a non-empty, non-whitespace `dedupe_key` (`400 missing dedupe_key` otherwise) and sends `data["clear"] = "true"` so `ting-app` dismisses the matching Alert's notification and marks it read.
 - **FCM payload metadata:** every outbound FCM `data` map — heartbeats, Alerts across all routes (`/notify`, `/gotify/message`, `/ntfy`, `/trigger/{id}`), and `clear: true` payloads — carries `"schema_version": "1"` (the FCM wire-format Schema Version) and `"server_id"` (from `TING_SERVER_ID`, defaulting to `"ting-server"`). `ting-app` uses these to detect a server/app wire-format mismatch on whichever payload arrives first and attribute it to the right server instance.
 - **4 KB FCM limit:** Oversized `body` values are UTF-8 safely truncated with `…` so the serialized `data` map (including the Token's `label`, `schema_version`, and `server_id`) fits within 4,096 bytes. If non-body fields leave no room for `…` on a non-empty `body`, the request is rejected with `400` instead of dropping the body.
-- Status codes: `200` sent; `400` invalid JSON/priority/topic, missing/malformed Source, or bad `%`-encoding; `401` missing/unknown/revoked Token; `403` unregistered/unlinked Source or Topic not in the allowlist; `502` upstream FCM failure.
+- **Status codes:**
+  - `200` — sent
+  - `400` — invalid JSON/priority/topic, missing/malformed Source, bad `%`-encoding, missing `dedupe_key` when `clear: true`, or payload leaves no room for a non-empty truncated `body`
+  - `401` — missing/unknown/revoked Token
+  - `403` — unregistered/unlinked Source or Topic not in the allowlist
+  - `502` — upstream FCM failure
 
 ### `POST /gotify/message`
 Gotify-compatible route. Authenticates via `X-Gotify-Key`, `Authorization: Bearer`, or `?token=`. Negative `priority` values are rejected with `400 invalid priority` (`0` → `info`, `1–3` → `low`, `4–6` or omitted → `normal`, `7–8` → `high`, `9+` → `urgent`). The Source comes from `?source=` or `X-Source`, falling back to the Token's only linked Source — Gotify clients cannot set a Source, so a single-Source Token works unchanged, while a multi-Source Token must name one (there is no implicit `gotify` Source). The destination Topic comes from `?topic=` or the `X-Topic` header (query wins over the header), falling back to `default_topic`; it must be in the `topics` allowlist or the request is rejected with `403 topic not allowed` (`400 invalid topic` for malformed encoding).
@@ -182,7 +187,12 @@ ntfy-compatible route.
 
 ### `POST /trigger/{id}`
 
-Server-registered Trigger route. Authenticates via `Authorization: Bearer <token>` or `?token=<token>`. The Trigger's `title`, `body`, `priority`, `source`, `topic`, `url`, `image`, and `dedupe_key` are locked server-side from `TING_CONFIG`; callers pass `{"vars": {...}, "clear": false}` for `{{var}}` substitution and request-time clearing by Dedupe Key. Unknown top-level fields are rejected with `400`. Empty body is allowed when no placeholders are required.
+Server-registered Trigger route. Authenticates via `Authorization: Bearer <token>` or `?token=<token>`. The Trigger's `title`, `body`, `priority`, `source`, `topic`, `url`, `image`, and `dedupe_key` are locked server-side from `TING_CONFIG`.
+
+- **Request body:** `{"vars": {...}, "clear": false}` (empty body is allowed when no placeholders are required; unknown top-level fields return `400`).
+- **Variables:** `vars` values may be strings, numbers, or booleans (`null` returns `400 invalid vars`). Missing placeholders return `400 missing variables: ...`.
+- **Clearing:** `clear: true` requires a Trigger with a non-empty `dedupe_key` (`400 missing dedupe_key` or `400 empty dedupe_key` otherwise) and sends `data["clear"] = "true"`.
+- **Response:** `200 OK` with `{"status":"sent"}`; unknown Trigger ID returns `404 trigger not found`.
 
 ```sh
 curl -X POST https://ting.example.com/trigger/backup.failed \
