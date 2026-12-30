@@ -1,6 +1,5 @@
 # ting-server
 
-> **Work in progress:** This project is under active early development.
 
 Lightweight Go HTTP-to-FCM relay for self-hosted homelab alerting. Accepts webhooks from Gatus, `curl`, cron scripts, and Gotify/ntfy clients, authenticates each caller with its own Token, and forwards `data`-only, high-priority pushes to Google Firebase Cloud Messaging (FCM) HTTP v1 using your own Firebase Service Account.
 
